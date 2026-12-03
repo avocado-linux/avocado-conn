@@ -49,9 +49,16 @@ api_url = "https://connect.example.com"
 # device_id_source = "dmi"
 
 # MQTT runs over TLS. Plain TCP (claim response tls = false, or no tls and a
-# port other than 8883) is refused unless this is set. For a local development
-# broker only: plain TCP sends the device JWT and tunnel keys in the clear.
+# port other than 8883) is refused unless this is set: the device then idles
+# and can't be reached over the air until it's set. Needed for a plain-TCP
+# broker, e.g. local development or an on-prem server without TLS. Plain TCP
+# sends the device JWT and tunnel keys in the clear.
 # allow_plaintext_mqtt = true
+
+# TLS offers the hybrid post-quantum key exchange X25519MLKEM768 by default.
+# Set false only if a firewall on the path drops its larger (~1.4 KB)
+# ClientHello; TLS then offers X25519, P-256 and P-384.
+# tls_post_quantum = false
 
 # ---------------------------------------------------------------------------
 # Intervals

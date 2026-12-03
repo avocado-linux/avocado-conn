@@ -17,7 +17,13 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - **Breaking:** MQTT over plain TCP (claim response `tls: false`, or no
   `tls` and a port other than 8883) now needs `allow_plaintext_mqtt = true`
   in the device config. Without it, conn logs an error and idles until
-  restarted instead of sending the device JWT in the clear.
+  restarted instead of sending the device JWT in the clear. A device in this
+  state can't be reached over the air: set the key and restart. A device
+  that claims against a plain-TCP server saves its credentials first, so
+  setting the key later is enough (and `remove_claim_token_file` has
+  already removed the token).
+- `tls_post_quantum = false` turns X25519MLKEM768 off, for networks whose
+  firewalls drop the larger ClientHello.
 
 ### Added
 

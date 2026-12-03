@@ -47,6 +47,13 @@ cat > .cargo/config.toml << EOF
 rustflags = ["--sysroot=$SDKTARGETSYSROOT/usr", "-C", "link-arg=--sysroot=$SDKTARGETSYSROOT"]
 EOF
 
+# aws-lc-sys (the rustls crypto provider) builds AWS-LC from source with the
+# SDK's C compiler: never link a system AWS-LC the sysroot might carry, and
+# never fall back to cmake (not in the SDK), so an unsupported target fails
+# with a clear cc error.
+export AWS_LC_SYS_USE_SYSTEM=0
+export AWS_LC_SYS_CMAKE_BUILDER=0
+
 # Use a persistent cargo registry cache to avoid re-downloading crates
 export CARGO_HOME="${AVOCADO_BUILD_DIR}/.cargo-cache"
 

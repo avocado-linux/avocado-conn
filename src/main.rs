@@ -40,15 +40,27 @@ enum Commands {
 /// transitive change ever re-adds a second provider on this rustls crate. A
 /// side-by-side rustls major would have its own config, and is caught by the
 /// duplicate-rustls CI guard instead.
-fn install_crypto_provider() {
+///
+/// `post_quantum = false` (config `tls_post_quantum`) drops X25519MLKEM768 and
+/// offers only the classical groups, an escape hatch for networks that drop
+/// the larger ClientHello. It must run before any TLS client is built:
+/// reqwest panics without an installed provider.
+fn install_crypto_provider(post_quantum: bool) {
     // Err only means a provider is already installed (e.g. by another test).
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let _ = crypto_provider(post_quantum).install_default();
+}
+
+fn crypto_provider(post_quantum: bool) -> rustls::crypto::CryptoProvider {
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+    let mut provider = default_provider();
+    if !post_quantum {
+        provider.kx_groups = vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1];
+    }
+    provider
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    install_crypto_provider();
-
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -65,6 +77,11 @@ async fn main() -> Result<()> {
 
     let config = AgentConfig::load(&config_path)?;
     config.validate_claim_config()?;
+
+    install_crypto_provider(config.tls_post_quantum);
+    if !config.tls_post_quantum {
+        info!("tls_post_quantum = false: TLS offers classical key exchange only");
+    }
 
     match cli.command {
         Commands::Run => run_daemon(config).await?,
@@ -193,7 +210,7 @@ mod tests {
     /// dropped, or the provider swapped back to ring, which has no ML-KEM).
     #[test]
     fn rustls_provider_offers_x25519mlkem768_first() {
-        super::install_crypto_provider();
+        super::install_crypto_provider(true);
 
         let mut root_store = rustls::RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -213,5 +230,29 @@ mod tests {
         );
         // Classical fallback for servers without ML-KEM.
         assert!(groups.contains(&NamedGroup::X25519), "{groups:?}");
+    }
+
+    /// The `tls_post_quantum = false` escape hatch: classical groups only,
+    /// X25519 first. Not installed, so it can't race the process-wide
+    /// default the other tests rely on.
+    #[test]
+    fn post_quantum_can_be_turned_off() {
+        let names = |pq| -> Vec<NamedGroup> {
+            super::crypto_provider(pq)
+                .kx_groups
+                .iter()
+                .map(|g| g.name())
+                .collect()
+        };
+        assert_eq!(names(true)[0], NamedGroup::X25519MLKEM768);
+        let off = names(false);
+        assert_eq!(
+            off,
+            [
+                NamedGroup::X25519,
+                NamedGroup::secp256r1,
+                NamedGroup::secp384r1
+            ]
+        );
     }
 }

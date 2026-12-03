@@ -73,6 +73,16 @@ pub struct AgentConfig {
     /// on the device only, for a local development broker.
     #[serde(default)]
     pub allow_plaintext_mqtt: bool,
+    /// Offer the hybrid post-quantum key exchange X25519MLKEM768 on TLS
+    /// connections (default true). Set false only if a network device on the
+    /// path drops the larger ClientHello it needs (~1.4 KB, two TCP
+    /// segments); TLS then offers X25519, P-256 and P-384 only.
+    #[serde(default = "default_true")]
+    pub tls_post_quantum: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// `[local_handler]`: Unix socket of a local process that receives server
@@ -233,6 +243,7 @@ impl Default for AgentConfig {
             metadata_dir: default_metadata_dir(),
             local_handler: None,
             allow_plaintext_mqtt: false,
+            tls_post_quantum: true,
         }
     }
 }
@@ -534,6 +545,14 @@ mod tests {
         assert!(!cfg.allow_plaintext_mqtt);
         let cfg: AgentConfig = toml::from_str("allow_plaintext_mqtt = true").unwrap();
         assert!(cfg.allow_plaintext_mqtt);
+    }
+
+    #[test]
+    fn post_quantum_tls_is_on_unless_turned_off() {
+        assert!(AgentConfig::default().tls_post_quantum);
+        assert!(toml::from_str::<AgentConfig>("").unwrap().tls_post_quantum);
+        let cfg: AgentConfig = toml::from_str("tls_post_quantum = false").unwrap();
+        assert!(!cfg.tls_post_quantum);
     }
 
     #[test]
