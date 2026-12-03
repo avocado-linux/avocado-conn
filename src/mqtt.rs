@@ -152,9 +152,8 @@ pub async fn connect_and_run(
     avocadoctl_socket: &str,
     local_handler: Option<&tokio::sync::mpsc::Sender<String>>,
 ) -> Result<()> {
-    // Read root version from avocadoctl (best-effort, don't fail if unavailable)
-    let root_version = varlink_get_root_version(avocadoctl_socket).await;
-    if let Some(v) = root_version {
+    // Root version: logged here; every shadow re-reads it (current_shadow).
+    if let Some(v) = varlink_get_root_version(avocadoctl_socket).await {
         info!(root_version = v, "read root.json version from avocadoctl");
     }
     // Query active runtime from avocadoctl (overrides config if available)
@@ -256,19 +255,13 @@ pub async fn connect_and_run(
                             .publish(&presence_topic, QoS::AtMostOnce, false, [0x01u8])
                             .await?;
                         // Send device shadow: capabilities + config + runtime + tuf reported on every connect.
-                        let mut shadow = serde_json::json!({
-                            "type": "shadow",
-                            "tunnels": rat_available.load(Ordering::Relaxed),
-                            "keepalive_secs": keepalive_secs,
-                        });
-                        if let Some(rt) = &runtime {
-                            shadow["runtime_id"] = serde_json::json!(rt.id);
-                            shadow["runtime_name"] = serde_json::json!(rt.name);
-                            shadow["runtime_version"] = serde_json::json!(rt.version);
-                        }
-                        if let Some(v) = root_version {
-                            shadow["root_version"] = serde_json::json!(v);
-                        }
+                        let (shadow, _) = current_shadow(
+                            avocadoctl_socket,
+                            rat_available.load(Ordering::Relaxed),
+                            keepalive_secs,
+                            &runtime,
+                        )
+                        .await;
                         client
                             .publish(&event_topic, QoS::AtLeastOnce, false, shadow.to_string())
                             .await?;
@@ -522,29 +515,6 @@ async fn handle_server_message(
                     {
                         Ok(()) => {
                             info!("runtime update applied successfully");
-                            // Re-read root version and active runtime after update, send updated shadow
-                            let new_rv = varlink_get_root_version(&socket).await;
-                            let new_rt = varlink_get_active_runtime(&socket).await;
-                            let mut shadow = serde_json::json!({
-                                "type": "shadow",
-                                "tunnels": rat.load(Ordering::Relaxed),
-                                "keepalive_secs": keepalive,
-                            });
-                            if let Some(v) = new_rv {
-                                info!(root_version = v, "re-read root version after update");
-                                shadow["root_version"] = serde_json::json!(v);
-                            }
-                            if let Some(ref rt) = new_rt {
-                                info!(runtime_name = ?rt.name, runtime_version = ?rt.version, "re-read active runtime after update");
-                                shadow["runtime_id"] = serde_json::json!(rt.id);
-                                shadow["runtime_name"] = serde_json::json!(rt.name);
-                                shadow["runtime_version"] = serde_json::json!(rt.version);
-                            } else if let Some(rt) = &runtime_clone {
-                                shadow["runtime_id"] = serde_json::json!(rt.id);
-                                shadow["runtime_name"] = serde_json::json!(rt.name);
-                                shadow["runtime_version"] = serde_json::json!(rt.version);
-                            }
-                            let _ = tx.send(shadow.to_string());
                             serde_json::json!({"type": "update_result", "success": true})
                         }
                         Err(e) => {
@@ -552,6 +522,12 @@ async fn handle_server_message(
                             serde_json::json!({"type": "update_result", "success": false, "error": e.to_string()})
                         }
                     };
+                    // Re-read after success *and* failure: a failed update may
+                    // still have walked the TUF root forward.
+                    let (shadow, rv) =
+                        current_shadow(&socket, rat.load(Ordering::Relaxed), keepalive, &runtime_clone).await;
+                    info!(root_version = ?rv, "re-read root version and runtime after update");
+                    let _ = tx.send(shadow.to_string());
                     let _ = tx.send(event.to_string());
                     }
                 }));
@@ -750,6 +726,35 @@ async fn handle_server_message(
     }
 }
 
+/// The device shadow, built from fresh avocadoctl reads so a root version or
+/// runtime that changed since conn started (an update, a TUF root walk, a
+/// local avocadoctl run) is never reported stale. `runtime_fallback` (from
+/// the config) is used when avocadoctl can't report the active runtime.
+/// Returns the shadow and the root version in it.
+pub async fn current_shadow(
+    avocadoctl_socket: &str,
+    tunnels: bool,
+    keepalive_secs: u64,
+    runtime_fallback: &Option<RuntimeConfig>,
+) -> (serde_json::Value, Option<u64>) {
+    let mut shadow = serde_json::json!({
+        "type": "shadow",
+        "tunnels": tunnels,
+        "keepalive_secs": keepalive_secs,
+    });
+    let root_version = varlink_get_root_version(avocadoctl_socket).await;
+    if let Some(v) = root_version {
+        shadow["root_version"] = serde_json::json!(v);
+    }
+    let runtime = varlink_get_active_runtime(avocadoctl_socket).await;
+    if let Some(rt) = runtime.as_ref().or(runtime_fallback.as_ref()) {
+        shadow["runtime_id"] = serde_json::json!(rt.id);
+        shadow["runtime_name"] = serde_json::json!(rt.name);
+        shadow["runtime_version"] = serde_json::json!(rt.version);
+    }
+    (shadow, root_version)
+}
+
 /// Query the device's root.json version via avocadoctl's varlink Show method.
 ///
 /// Returns `Some(version)` if root.json exists, `None` if unavailable.
@@ -762,7 +767,9 @@ pub async fn varlink_get_root_version(socket_addr: &str) -> Option<u64> {
     let mut stream = match tokio::net::UnixStream::connect(path).await {
         Ok(s) => s,
         Err(e) => {
-            warn!("varlink root version: failed to connect to {path}: {e}");
+            // debug: the shadow watchdog polls this every 30s, and a device
+            // without avocadoctl would otherwise warn forever.
+            tracing::debug!("varlink root version: failed to connect to {path}: {e}");
             return None;
         }
     };
@@ -1388,6 +1395,67 @@ mod tests {
             server.await.unwrap(),
             Some(rustls::NamedGroup::X25519MLKEM768)
         );
+    }
+
+    /// A fake avocadoctl varlink socket: RootAuthority.Show answers the
+    /// current value of `root`, Runtimes.List one active runtime.
+    fn fake_avocadoctl(name: &str, root: Arc<std::sync::atomic::AtomicU64>) -> String {
+        use tokio::io::AsyncReadExt;
+        let dir = std::env::temp_dir().join(format!("conn-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("avocadoctl.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut conn, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                conn.read_to_end(&mut buf).await.unwrap();
+                let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                let req: serde_json::Value = serde_json::from_slice(&buf[..end]).unwrap();
+                let resp = match req["method"].as_str().unwrap() {
+                    "org.avocado.RootAuthority.Show" => serde_json::json!({"parameters": {
+                        "authority": {"version": root.load(Ordering::SeqCst)}}}),
+                    _ => serde_json::json!({"parameters": {"runtimes": [{
+                        "id": "rt1", "active": true,
+                        "runtime": {"name": "dev", "version": "1.0"}}]}}),
+                };
+                let mut out = serde_json::to_vec(&resp).unwrap();
+                out.push(0);
+                conn.write_all(&out).await.unwrap();
+            }
+        });
+        format!("unix:{}", sock.display())
+    }
+
+    #[tokio::test]
+    async fn every_shadow_reports_the_current_root_version() {
+        let root = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let socket = fake_avocadoctl("shadow-root", root.clone());
+
+        let (shadow, rv) = current_shadow(&socket, true, 30, &None).await;
+        assert_eq!(rv, Some(1));
+        assert_eq!(shadow["root_version"], 1);
+        assert_eq!(shadow["runtime_name"], "dev");
+        assert_eq!(shadow["tunnels"], true);
+
+        // avocadoctl walks to 2.root.json behind conn's back.
+        root.store(2, Ordering::SeqCst);
+        let (shadow, rv) = current_shadow(&socket, true, 30, &None).await;
+        assert_eq!(rv, Some(2));
+        assert_eq!(shadow["root_version"], 2);
+    }
+
+    #[tokio::test]
+    async fn without_avocadoctl_the_shadow_uses_the_config_runtime() {
+        let cfg_rt = Some(RuntimeConfig {
+            id: Some("cfg".into()),
+            name: Some("from-config".into()),
+            version: Some("0.1".into()),
+        });
+        let (shadow, rv) = current_shadow("unix:/nonexistent/ctl.sock", false, 30, &cfg_rt).await;
+        assert_eq!(rv, None);
+        assert!(shadow.get("root_version").is_none());
+        assert_eq!(shadow["runtime_name"], "from-config");
     }
 
     #[test]

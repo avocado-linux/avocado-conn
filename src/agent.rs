@@ -13,6 +13,12 @@ use crate::mqtt;
 const FAST_RAT_PROBES: u32 = 5;
 
 /// Delay before the next rat probe: 2 s while fast probes remain, else 30 s.
+/// Whether a re-read root version is news worth a shadow. An unreadable
+/// root (avocadoctl restarting, `None`) is not: the last known value stands.
+fn root_changed(last: Option<u64>, now: Option<u64>) -> bool {
+    now.is_some() && now != last
+}
+
 fn next_rat_probe_delay(fast_left: &mut u32) -> Duration {
     if *fast_left > 0 {
         *fast_left -= 1;
@@ -83,11 +89,13 @@ pub async fn run(
         });
     }
 
-    // Rat availability watchdog — re-probes the rat socket every 30s and
-    // publishes an updated shadow if the value changes. This handles both
-    // boot races (rat starts after conn) and runtime restarts of rat. If the
-    // startup probe missed rat, the first few re-probes come fast: after an OTA
-    // activation conn can start before rat binds its socket.
+    // Shadow watchdog — every 30s re-probes the rat socket and re-reads the
+    // TUF root version, and publishes an updated shadow when either changed.
+    // Rat: boot races (rat starts after conn) and rat restarts; if the
+    // startup probe missed rat, the first few re-probes come fast, since after
+    // an OTA activation conn can start before rat binds its socket. Root: a
+    // root walk conn didn't drive (a local avocadoctl run) or one that
+    // happened while MQTT was down still reaches Connect without a restart.
     {
         let rat = rat_available.clone();
         let socket_path = rat_socket_path.clone();
@@ -96,6 +104,7 @@ pub async fn run(
         let avocadoctl = avocadoctl_socket.clone();
         let rt_cfg = runtime.clone();
         let mut fast_left = if initial { 0 } else { FAST_RAT_PROBES };
+        let mut last_root = mqtt::varlink_get_root_version(&avocadoctl).await;
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(next_rat_probe_delay(&mut fast_left)).await;
@@ -111,24 +120,18 @@ pub async fn run(
                         "rat availability changed"
                     );
                     rat.store(now_available, Ordering::Relaxed);
-                    // Publish updated shadow so the server knows immediately.
-                    let mut shadow = serde_json::json!({
-                        "type": "shadow",
-                        "tunnels": now_available,
-                        "keepalive_secs": keepalive,
-                    });
-                    if let Some(v) = mqtt::varlink_get_root_version(&avocadoctl).await {
-                        shadow["root_version"] = serde_json::json!(v);
-                    }
-                    if let Some(rt) = mqtt::varlink_get_active_runtime(&avocadoctl).await {
-                        shadow["runtime_id"] = serde_json::json!(rt.id);
-                        shadow["runtime_name"] = serde_json::json!(rt.name);
-                        shadow["runtime_version"] = serde_json::json!(rt.version);
-                    } else if let Some(ref rt) = rt_cfg {
-                        shadow["runtime_id"] = serde_json::json!(rt.id);
-                        shadow["runtime_name"] = serde_json::json!(rt.name);
-                        shadow["runtime_version"] = serde_json::json!(rt.version);
-                    }
+                }
+                let now_root = mqtt::varlink_get_root_version(&avocadoctl).await;
+                let root_moved = root_changed(last_root, now_root);
+                if root_moved {
+                    info!(was = ?last_root, now = ?now_root, "TUF root version changed");
+                }
+                if now_root.is_some() {
+                    last_root = now_root;
+                }
+                if now_available != was_available || root_moved {
+                    let (shadow, _) =
+                        mqtt::current_shadow(&avocadoctl, now_available, keepalive, &rt_cfg).await;
                     let _ = tx.send(shadow.to_string());
                 }
             }
@@ -231,5 +234,14 @@ mod tests {
         assert_eq!(delays, [2, 2, 2, 2, 2, 30, 30]);
         // rat found at startup: straight to the normal cadence.
         assert_eq!(next_rat_probe_delay(&mut 0).as_secs(), 30);
+    }
+
+    #[test]
+    fn a_new_root_version_is_news_but_an_unreadable_one_is_not() {
+        assert!(root_changed(Some(1), Some(2)));
+        assert!(root_changed(None, Some(1)));
+        assert!(!root_changed(Some(2), Some(2)));
+        assert!(!root_changed(Some(2), None));
+        assert!(!root_changed(None, None));
     }
 }

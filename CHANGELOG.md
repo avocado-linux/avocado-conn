@@ -25,6 +25,14 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - `tls_post_quantum = false` turns X25519MLKEM768 off, for networks whose
   firewalls drop the larger ClientHello.
 
+### Fixed
+
+- The TUF root version in the shadow is re-read every time a shadow is sent,
+  after a failed update as well as a successful one (a failed update can
+  still walk the root forward), and a root change conn didn't drive is
+  reported within 30 s. Before, it could stay stale until the next
+  reconnect.
+
 ### Added
 
 - Tunnels take an optional WireGuard pre-shared key: a `preshared_key`
