@@ -66,6 +66,13 @@ pub struct AgentConfig {
     /// Optional local handler process (see `local_handler`). Unset: off.
     #[serde(default)]
     pub local_handler: Option<LocalHandlerConfig>,
+    /// Allow MQTT over plain TCP when the claim response or `[mqtt]` asks for
+    /// it (`tls = false`, or no `tls` and a port other than 8883). Default
+    /// false: conn then refuses to connect and idles, because a plaintext
+    /// channel carries the device JWT and tunnel keys in the clear. Set it
+    /// on the device only, for a local development broker.
+    #[serde(default)]
+    pub allow_plaintext_mqtt: bool,
 }
 
 /// `[local_handler]`: Unix socket of a local process that receives server
@@ -110,9 +117,17 @@ pub struct MqttConfig {
     pub password: String,
     pub client_id: String,
     /// Explicit TLS toggle from the claim API. When `None`, auto-detect by port
-    /// (8883 → TLS, else plain TCP).
+    /// (8883 → TLS, else plain TCP). Plain TCP also needs the device-side
+    /// `allow_plaintext_mqtt`.
     #[serde(default)]
     pub tls: Option<bool>,
+}
+
+impl MqttConfig {
+    /// Whether the broker settings ask for MQTT over TLS.
+    pub fn wants_tls(&self) -> bool {
+        self.tls.unwrap_or(self.port == 8883)
+    }
 }
 
 fn default_mqtt_host() -> String {
@@ -217,6 +232,7 @@ impl Default for AgentConfig {
             mqtt_port: default_mqtt_port(),
             metadata_dir: default_metadata_dir(),
             local_handler: None,
+            allow_plaintext_mqtt: false,
         }
     }
 }
@@ -510,6 +526,30 @@ mod tests {
         write_conf("claim_token = \"inline\"");
         assert!(AgentConfig::load(&conf).is_err());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn plaintext_mqtt_needs_an_explicit_opt_in() {
+        let cfg: AgentConfig = toml::from_str("").unwrap();
+        assert!(!cfg.allow_plaintext_mqtt);
+        let cfg: AgentConfig = toml::from_str("allow_plaintext_mqtt = true").unwrap();
+        assert!(cfg.allow_plaintext_mqtt);
+    }
+
+    #[test]
+    fn mqtt_wants_tls_from_the_flag_or_port_8883() {
+        let mqtt = |port, tls| MqttConfig {
+            host: "h".into(),
+            port,
+            username: "u".into(),
+            password: "p".into(),
+            client_id: "c".into(),
+            tls,
+        };
+        assert!(mqtt(8883, None).wants_tls());
+        assert!(!mqtt(1883, None).wants_tls());
+        assert!(mqtt(1883, Some(true)).wants_tls());
+        assert!(!mqtt(8883, Some(false)).wants_tls());
     }
 
     #[test]

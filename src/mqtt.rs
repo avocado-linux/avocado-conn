@@ -109,9 +109,23 @@ fn tunnel_ack_and_configure(tunnel_id: &str, prep: &TunnelPrep, cfg: &TunnelConf
         "device_endpoint_port": prep.listen_port,
         "device_proxy_port": cfg.device_proxy_port,
         "cidr_blocks": cfg.cidr_blocks,
+        // This device forwards a `preshared_key` in tunnel_established to
+        // rat. Older conn versions ignore one, so Connect only sends a PSK
+        // to devices that say this.
+        "tunnel_psk": true,
     })
     .to_string();
     vec![ack, configure]
+}
+
+/// The MQTT TLS client config. It uses the process-wide rustls provider
+/// (aws-lc-rs, installed in main), which offers X25519MLKEM768 first.
+fn tls_client_config(
+    roots: rumqttc::tokio_rustls::rustls::RootCertStore,
+) -> rumqttc::tokio_rustls::rustls::ClientConfig {
+    rumqttc::tokio_rustls::rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth()
 }
 
 /// Largest MQTT packet accepted or sent. Fits both brokers Connect runs:
@@ -179,18 +193,18 @@ pub async fn connect_and_run(
     ));
 
     // TLS: explicit from claim response, or auto-detect by port (8883 = TLS).
-    let use_tls = cfg.tls.unwrap_or(cfg.port == 8883);
+    // Plain TCP only reaches here with the device-side allow_plaintext_mqtt
+    // (checked in main before the agent starts).
+    let use_tls = cfg.wants_tls();
     if use_tls {
-        use rumqttc::tokio_rustls::rustls;
-        let mut root_store = rustls::RootCertStore::empty();
+        let mut root_store = rumqttc::tokio_rustls::rustls::RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls_config = rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
         options.set_transport(rumqttc::Transport::tls_with_config(
-            rumqttc::TlsConfiguration::Rustls(Arc::new(tls_config)),
+            rumqttc::TlsConfiguration::Rustls(Arc::new(tls_client_config(root_store))),
         ));
         info!("MQTT TLS enabled");
+    } else {
+        warn!("MQTT over plain TCP (allow_plaintext_mqtt is set)");
     }
 
     let (client, mut eventloop) = AsyncClient::new(options, 64);
@@ -628,9 +642,22 @@ async fn handle_server_message(
             let relay_node_address = msg["relay_node_address"].as_str().unwrap_or("");
             let server_listen_port = msg["server_listen_port"].as_u64().unwrap_or(0) as u16;
 
+            // Optional per-tunnel WireGuard PSK from Connect: mixes a
+            // symmetric secret into the handshake so a future quantum attack
+            // on X25519 alone can't decrypt recorded tunnel traffic. Absent:
+            // no PSK, as before. Malformed: don't open the tunnel, since the
+            // relay already expects a PSK and the handshake would fail.
+            let preshared_key = match parse_preshared_key(&msg["preshared_key"]) {
+                Ok(psk) => psk,
+                Err(e) => {
+                    error!(tunnel_id, "not opening tunnel: {e:#}");
+                    return vec![tunnel_close_msg(&tunnel_id)];
+                }
+            };
+
             let ttl_secs = remaining_ttl_secs(&prep.expires_at);
 
-            let open_req = serde_json::json!({
+            let mut open_req = serde_json::json!({
                 "command": "open",
                 "id": tunnel_id,
                 "interface": {
@@ -649,6 +676,9 @@ async fn handle_server_message(
                 },
                 "ttl_secs": ttl_secs,
             });
+            if let Some(psk) = preshared_key {
+                open_req["peer"]["preshared_key"] = serde_json::Value::String(psk);
+            }
 
             if let Err(e) = rat_call(cfg, &open_req).await {
                 error!(tunnel_id, "rat open failed: {e:#}");
@@ -932,6 +962,25 @@ async fn prepare_tunnel(tunnel_id: &str, cfg: &TunnelConfig) -> Result<TunnelPre
     })
 }
 
+/// Validate the optional `preshared_key` of a `tunnel_established`: standard
+/// base64 of exactly 32 bytes (the `wg genpsk` format), passed on unchanged.
+fn parse_preshared_key(value: &serde_json::Value) -> Result<Option<String>> {
+    use base64::Engine;
+    match value {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(s) => {
+            let ok = base64::engine::general_purpose::STANDARD
+                .decode(s)
+                .is_ok_and(|b| b.len() == 32);
+            if !ok {
+                bail!("preshared_key is not base64 of 32 bytes");
+            }
+            Ok(Some(s.clone()))
+        }
+        _ => bail!("preshared_key is not a string"),
+    }
+}
+
 fn generate_wg_private_key() -> String {
     use base64::Engine;
     use rand::RngCore;
@@ -1156,6 +1205,188 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .starts_with("prepare_failed")
+        );
+    }
+
+    /// A fake rat that answers every request with `{"ok":true}` and hands
+    /// each request it got to the test.
+    fn fake_rat(
+        name: &str,
+    ) -> (
+        std::path::PathBuf,
+        tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
+    ) {
+        let dir = std::env::temp_dir().join(format!("conn-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("rat.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((conn, _)) = listener.accept().await {
+                let (rd, mut wr) = conn.into_split();
+                let line = BufReader::new(rd)
+                    .lines()
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let _ = tx.send(serde_json::from_str(&line).unwrap());
+                wr.write_all(b"{\"ok\":true}\n").await.unwrap();
+            }
+        });
+        (sock, rx)
+    }
+
+    /// Run one tunnel_established for a prepared `t1` against `sock`.
+    async fn established(sock: &std::path::Path, extra: serde_json::Value) -> Vec<String> {
+        let cfg = crate::config::TunnelConfig {
+            rat_socket_path: sock.to_string_lossy().into(),
+            rat_timeout_secs: 5,
+            ..Default::default()
+        };
+        let mut pending = HashMap::new();
+        pending.insert(
+            "t1".to_string(),
+            TunnelPrep {
+                private_key: generate_wg_private_key(),
+                listen_port: 51000,
+                iface_name: "avot1".into(),
+                expires_at: "2030-01-01T00:00:00Z".into(),
+                tunnel_prn: String::new(),
+            },
+        );
+        let mut msg = serde_json::json!({
+            "type": "tunnel_established",
+            "tunnel_id": "t1",
+            "device_tunnel_ip": "10.100.0.2",
+            "server_public_key": "c2VydmVy",
+            "server_tunnel_ip": "10.100.0.1",
+            "relay_node_address": "192.0.2.1",
+            "server_listen_port": 51820,
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            msg[k] = v.clone();
+        }
+        let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+        handle_server_message(
+            &msg.to_string(),
+            &mut pending,
+            &cfg,
+            &Arc::new(Mutex::new(HashMap::new())),
+            &Arc::new(AtomicBool::new(true)),
+            "",
+            "",
+            None,
+            None,
+            &None,
+            "/nonexistent.sock",
+            &out_tx,
+            30,
+            None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_preshared_key_is_forwarded_to_rat_open() {
+        let (sock, mut seen) = fake_rat("psk-fwd");
+        let psk = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        assert!(
+            established(&sock, serde_json::json!({"preshared_key": psk}))
+                .await
+                .is_empty()
+        );
+        let open = seen.try_recv().unwrap();
+        assert_eq!(open["command"], "open");
+        assert_eq!(open["peer"]["preshared_key"], psk);
+        assert_eq!(open["peer"]["public_key"], "c2VydmVy");
+    }
+
+    #[tokio::test]
+    async fn without_a_preshared_key_rat_open_has_none() {
+        let (sock, mut seen) = fake_rat("psk-none");
+        assert!(established(&sock, serde_json::json!({})).await.is_empty());
+        let open = seen.try_recv().unwrap();
+        assert_eq!(open["command"], "open");
+        assert!(open["peer"].get("preshared_key").is_none(), "{open}");
+    }
+
+    #[tokio::test]
+    async fn a_malformed_preshared_key_closes_instead_of_opening() {
+        for bad in [
+            serde_json::json!("not base64!"),
+            serde_json::json!("AAECAwQ="), // 5 bytes
+            serde_json::json!(42),
+        ] {
+            let (sock, mut seen) = fake_rat("psk-bad");
+            let replies = established(&sock, serde_json::json!({"preshared_key": bad})).await;
+            assert_eq!(replies, vec![tunnel_close_msg("t1")]);
+            assert!(seen.try_recv().is_err(), "rat must not be called for {bad}");
+            // The key never reaches a log line or reply.
+            assert!(!replies[0].contains("AAECAwQ"));
+        }
+    }
+
+    #[test]
+    fn tunnel_configure_advertises_psk_support() {
+        let prep = TunnelPrep {
+            private_key: generate_wg_private_key(),
+            listen_port: 51000,
+            iface_name: "avot1".into(),
+            expires_at: String::new(),
+            tunnel_prn: String::new(),
+        };
+        let replies = tunnel_ack_and_configure("t1", &prep, &TunnelConfig::default());
+        let configure: serde_json::Value = serde_json::from_str(&replies[1]).unwrap();
+        assert_eq!(configure["tunnel_psk"], true);
+    }
+
+    /// A full TLS 1.3 handshake through the MQTT client config against a
+    /// local rustls server that also supports X25519MLKEM768: the hybrid
+    /// group must be the one negotiated, with no HelloRetryRequest.
+    #[tokio::test]
+    async fn mqtt_tls_negotiates_x25519mlkem768() {
+        use rumqttc::tokio_rustls::{TlsAcceptor, TlsConnector, rustls};
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let cert = rcgen::generate_simple_self_signed(vec!["broker.test".into()]).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let server_cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into()),
+            )
+            .unwrap();
+
+        let (c, s) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let tls = TlsAcceptor::from(Arc::new(server_cfg))
+                .accept(s)
+                .await
+                .unwrap();
+            tls.get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|g| g.name())
+        });
+        let client = TlsConnector::from(Arc::new(tls_client_config(roots)))
+            .connect("broker.test".try_into().unwrap(), c)
+            .await
+            .unwrap();
+        let (_, conn) = client.get_ref();
+        let group = conn.negotiated_key_exchange_group().map(|g| g.name());
+        assert_eq!(group, Some(rustls::NamedGroup::X25519MLKEM768));
+        assert_eq!(
+            conn.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+        assert_eq!(conn.handshake_kind(), Some(rustls::HandshakeKind::Full));
+        assert_eq!(
+            server.await.unwrap(),
+            Some(rustls::NamedGroup::X25519MLKEM768)
         );
     }
 

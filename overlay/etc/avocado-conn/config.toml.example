@@ -48,6 +48,11 @@ api_url = "https://connect.example.com"
 # Required when claim_token is set.
 # device_id_source = "dmi"
 
+# MQTT runs over TLS. Plain TCP (claim response tls = false, or no tls and a
+# port other than 8883) is refused unless this is set. For a local development
+# broker only: plain TCP sends the device JWT and tunnel keys in the clear.
+# allow_plaintext_mqtt = true
+
 # ---------------------------------------------------------------------------
 # Intervals
 # ---------------------------------------------------------------------------
@@ -71,7 +76,8 @@ keepalive_secs = 30
 
 # [mqtt]
 # host = "mqtt.example.com"
-# port = 1883
+# port = 8883
+# tls = true
 # username = "DEVICE_UUID"
 # password = "DEVICE_JWT"
 # client_id = "device-DEVICE_UUID"

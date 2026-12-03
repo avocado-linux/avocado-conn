@@ -29,22 +29,25 @@ enum Commands {
     Run,
 }
 
+/// Install aws-lc-rs as this process's rustls 0.23 crypto provider.
+///
+/// Its default key-exchange order (with rustls' `prefer-post-quantum`) puts the
+/// hybrid X25519MLKEM768 first, so every TLS connection conn makes (MQTT,
+/// claim, API) offers it and falls back to X25519 against servers without it.
+///
+/// Cargo.toml keeps aws-lc-rs the only provider in the tree, so rustls would
+/// auto-pick it anyway; installing it explicitly keeps the choice fixed if a
+/// transitive change ever re-adds a second provider on this rustls crate. A
+/// side-by-side rustls major would have its own config, and is caught by the
+/// duplicate-rustls CI guard instead.
+fn install_crypto_provider() {
+    // Err only means a provider is already installed (e.g. by another test).
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Defense-in-depth: Cargo.toml pins the dep graph so `ring` is the
-    // only crypto provider in the tree, and rustls 0.23 auto-picks when
-    // there's a single provider. Installing it explicitly here belts the
-    // suspenders — if a future transitive change accidentally re-adds a
-    // second provider on this same rustls 0.23 crate before CI catches it,
-    // the explicit install ensures `ring` stays the default.
-    //
-    // Caveat: this only configures *this* crate's rustls 0.23 instance.
-    // A future side-by-side rustls 0.24 from a transitive bump would have
-    // its own provider config independent of this call. That scenario is
-    // covered by the duplicate-rustls CI guard, not this install.
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .expect("install rustls ring crypto provider");
+    install_crypto_provider();
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -126,6 +129,21 @@ async fn run_daemon(config: AgentConfig) -> Result<()> {
 
     config.remove_claim_token_file_if_claimed();
 
+    if !mqtt_cfg.wants_tls() && !config.allow_plaintext_mqtt {
+        // A server or config can't downgrade the channel on its own: plain
+        // TCP would carry the device JWT and tunnel keys in the clear.
+        // Restarting can't change that, so idle (ENG-1822) until the broker
+        // settings or the device-side opt-in change.
+        error!(
+            host = %mqtt_cfg.host,
+            port = mqtt_cfg.port,
+            "MQTT broker settings ask for plain TCP, which needs allow_plaintext_mqtt = true \
+             in the device config; idling until restart"
+        );
+        shutdown_signal().await;
+        return Ok(());
+    }
+
     // Phase 2: Run the MQTT agent with resolved credentials.
     info!(host = %mqtt_cfg.host, port = mqtt_cfg.port, "starting avocado-conn");
     agent::run(
@@ -163,33 +181,37 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
-    /// Regression guard for the rustls 0.23 dual-provider panic (PR #12).
-    /// Mirrors mqtt.rs's TLS config construction.
+    use rustls::NamedGroup;
+
+    /// Regression guard for the rustls 0.23 dual-provider panic (PR #12) and
+    /// for the post-quantum key exchange. Mirrors mqtt.rs's TLS config.
     ///
-    /// Catches:
-    /// - Dep-graph regressions where `rustls::crypto::ring` becomes
-    ///   unresolvable (compile error: `ring` feature dropped from rustls).
-    /// - Dep-graph regressions where `ClientConfig::builder()` panics
-    ///   because a second provider sneaks back into the tree.
-    /// - rustls API drift that breaks the build path mqtt.rs depends on.
-    ///
-    /// Does NOT catch: someone removing the `install_default()` call from
-    /// `main()` — `cargo test` runs in its own process, separate from main,
-    /// so this test does its own install. With the current dep graph
-    /// (single provider), removing the install would still work because
-    /// rustls auto-picks when only one provider is registered; the install
-    /// is defense-in-depth.
+    /// Catches: the `aws_lc_rs` feature dropped from rustls (compile error),
+    /// `ClientConfig::builder()` panicking because a second provider came
+    /// back, rustls API drift on the path mqtt.rs uses, and X25519MLKEM768
+    /// no longer being the first group offered (e.g. `prefer-post-quantum`
+    /// dropped, or the provider swapped back to ring, which has no ML-KEM).
     #[test]
-    fn rustls_provider_can_build_client_config() {
-        // Install ring for this test process. Returns Err if another test
-        // in the same process installed first — ignore; we just need *some*
-        // default registered before the builder runs.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+    fn rustls_provider_offers_x25519mlkem768_first() {
+        super::install_crypto_provider();
 
         let mut root_store = rustls::RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let _ = rustls::ClientConfig::builder()
+        let config = rustls::ClientConfig::builder()
             .with_root_certificates(root_store)
             .with_no_client_auth();
+        let groups: Vec<NamedGroup> = config
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect();
+        assert_eq!(
+            groups.first(),
+            Some(&NamedGroup::X25519MLKEM768),
+            "{groups:?}"
+        );
+        // Classical fallback for servers without ML-KEM.
+        assert!(groups.contains(&NamedGroup::X25519), "{groups:?}");
     }
 }

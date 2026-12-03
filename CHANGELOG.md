@@ -8,6 +8,25 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- TLS uses the aws-lc-rs crypto provider instead of ring, so every MQTT and
+  API connection offers the hybrid post-quantum key exchange X25519MLKEM768
+  first. Against a server without it, the handshake falls back to X25519
+  with no extra round trip. The binary grows by about 2 MB.
+- **Breaking:** MQTT over plain TCP (claim response `tls: false`, or no
+  `tls` and a port other than 8883) now needs `allow_plaintext_mqtt = true`
+  in the device config. Without it, conn logs an error and idles until
+  restarted instead of sending the device JWT in the clear.
+
+### Added
+
+- Tunnels take an optional WireGuard pre-shared key: a `preshared_key`
+  (base64, 32 bytes) in `tunnel_established` is passed to rat's `open` as
+  `peer.preshared_key`. A malformed key closes the tunnel instead of
+  opening it. `tunnel_configure` now carries `tunnel_psk: true` so Connect
+  knows the device accepts one.
+
 ## [0.3.0] - 2026-11-16
 
 ### Added

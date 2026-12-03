@@ -47,29 +47,30 @@ jobs:
         run: cargo build --verbose
 
       - name: Verify rustls dep-tree shape
-        # Two regression guards for the rustls 0.23 dual-provider panic
-        # fixed in PR #12. The behavioral regression (rustls API drift
-        # breaks ClientConfig construction) is covered by the
-        # rustls_provider_can_build_client_config test in src/main.rs.
+        # Regression guards for the rustls provider shape. The behavioral
+        # checks (provider offers X25519MLKEM768 first, a real handshake
+        # negotiates it) are tests in src/main.rs and src/mqtt.rs.
         run: |
           set -euo pipefail
 
-          # 1. aws-lc-rs must not be in the dep tree.
-          #    rumqttc is configured with use-rustls-no-provider precisely
-          #    to keep aws-lc-rs out. The explicit install_default() in
-          #    main() would still hide this at runtime by selecting ring,
-          #    so reintroducing aws-lc-rs wouldn't immediately re-trigger
-          #    the panic — but it would regress the intended single-
-          #    provider dep graph (binary size, build complexity, removal
-          #    of cmake/C-toolchain dependency) and weaken the layered
-          #    protection model. Fail CI to keep the dep graph clean.
-          if cargo tree -i aws-lc-rs 2>/dev/null | grep -q '^aws-lc-rs'; then
-            echo "::error::aws-lc-rs is back in the dep tree. The intended single-provider shape regressed — some feature change pulled it in. Runtime is still protected by main()'s install_default(), but the dep graph should stay aws-lc-rs-free (binary size + cross-compile simplicity)."
-            cargo tree -i aws-lc-rs
+          # 1. aws-lc-rs is the TLS provider: it is the one with ML-KEM, so
+          #    rustls offers the hybrid X25519MLKEM768 key exchange.
+          if ! cargo tree -e features -i rustls | grep -q 'rustls feature "aws_lc_rs"'; then
+            echo "::error::rustls lost its aws_lc_rs feature; the post-quantum key exchange depends on it."
             exit 1
           fi
 
-          # 2. Only one rustls major in the tree.
+          # 2. ring must not come back as a second rustls provider. rustls
+          #    0.23 refuses to auto-pick between two (the PR #12 panic), and
+          #    ring has no ML-KEM. ring may stay in the tree only as
+          #    rustls-webpki 0.102's backend (via rumqttc).
+          if cargo tree -e features -i rustls | grep -q 'rustls feature "ring"'; then
+            echo "::error::rustls has the ring feature again; some dependency feature re-added ring as a provider."
+            cargo tree -e features -i rustls
+            exit 1
+          fi
+
+          # 3. Only one rustls major in the tree.
           #    If a future bump introduces side-by-side rustls 0.24, that
           #    new copy has its own crypto provider config independent of
           #    ours — and could re-introduce the dual-provider scenario.
