@@ -14,16 +14,28 @@ and the project uses [Semantic Versioning](https://semver.org/).
   API connection offers the hybrid post-quantum key exchange X25519MLKEM768
   first. Against a server without it, the handshake falls back to X25519
   with no extra round trip. The binary grows by about 2 MB.
-- **Breaking:** MQTT over plain TCP (claim response `tls: false`, or no
-  `tls` and a port other than 8883) now needs `allow_plaintext_mqtt = true`
-  in the device config. Without it, conn logs an error and idles until
-  restarted instead of sending the device JWT in the clear. A device in this
-  state can't be reached over the air: set the key and restart. A device
-  that claims against a plain-TCP server saves its credentials first, so
-  setting the key later is enough (and `remove_claim_token_file` has
-  already removed the token).
-- `tls_post_quantum = false` turns X25519MLKEM768 off, for networks whose
-  firewalls drop the larger ClientHello.
+- **MQTT never runs over plain TCP unless the device opts in.** When the
+  claim response or `[mqtt]` asks for plain TCP (`tls: false`, or no `tls`
+  and a port other than 8883), conn uses TLS to the same host instead (port
+  1883 becomes 8883; any other port is kept) and logs a warning.
+  `allow_plaintext_mqtt = true` in the device config allows plain TCP, e.g.
+  for a local development broker.
+- `[mqtt]` without a `port` now means 8883 (TLS), not 1883. Set `port` and
+  `tls` explicitly: conn 0.3.0 reads a missing port as plain 1883.
+- MQTT reconnects back off when connects keep failing before the broker
+  answers: 5 s, doubling to 60 s (±20%). After a session ends normally the
+  first retry is still 5 s.
+- **Automatic post-quantum fallback.** When an MQTT connect fails in the TLS
+  phase, conn tries one TLS handshake with and one without post-quantum key
+  exchange. Only "classical works, post-quantum doesn't" counts (a firewall
+  dropping the larger ClientHello); certificate errors, a down network or a
+  slow broker don't. After 3 such failures in a row conn uses classical key
+  exchange, reports `tls_pq: false` in the shadow, and tries post-quantum
+  again on a reconnect after an hour. The claim alternates classical
+  attempts after 3 network errors. An on-path attacker can force this
+  downgrade (and record classical sessions); authentication is unaffected.
+  `tls_post_quantum = false` turns post-quantum off entirely.
+- The shadow carries `tls_pq`: whether MQTT uses post-quantum key exchange.
 
 ### Fixed
 

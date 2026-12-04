@@ -49,7 +49,7 @@ jobs:
       - name: Verify rustls dep-tree shape
         # Regression guards for the rustls provider shape. The behavioral
         # checks (provider offers X25519MLKEM768 first, a real handshake
-        # negotiates it) are tests in src/main.rs and src/mqtt.rs.
+        # negotiates it) are tests in src/tls.rs, src/main.rs and src/mqtt.rs.
         run: |
           set -euo pipefail
 

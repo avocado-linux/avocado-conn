@@ -118,14 +118,16 @@ fn tunnel_ack_and_configure(tunnel_id: &str, prep: &TunnelPrep, cfg: &TunnelConf
     vec![ack, configure]
 }
 
-/// The MQTT TLS client config. It uses the process-wide rustls provider
-/// (aws-lc-rs, installed in main), which offers X25519MLKEM768 first.
-fn tls_client_config(
-    roots: rumqttc::tokio_rustls::rustls::RootCertStore,
-) -> rumqttc::tokio_rustls::rustls::ClientConfig {
-    rumqttc::tokio_rustls::rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth()
+/// Whether a failed MQTT connect is worth a post-quantum handshake probe
+/// ([`crate::tls::pq_handshake_blocked`]): a TLS-phase error (rumqttc reports
+/// every handshake failure, certificate errors included, as `Tls(Io)`) or a
+/// connect timeout (which covers a stalled handshake). TCP errors and MQTT
+/// refusals can't be key exchange.
+pub fn worth_pq_probe(e: &rumqttc::ConnectionError) -> bool {
+    matches!(
+        e,
+        rumqttc::ConnectionError::Tls(_) | rumqttc::ConnectionError::NetworkTimeout
+    )
 }
 
 /// Largest MQTT packet accepted or sent. Fits both brokers Connect runs:
@@ -151,6 +153,8 @@ pub async fn connect_and_run(
     runtime: Option<RuntimeConfig>,
     avocadoctl_socket: &str,
     local_handler: Option<&tokio::sync::mpsc::Sender<String>>,
+    post_quantum: bool,
+    connacked: &mut bool,
 ) -> Result<()> {
     // Root version: logged here; every shadow re-reads it (current_shadow).
     if let Some(v) = varlink_get_root_version(avocadoctl_socket).await {
@@ -196,17 +200,22 @@ pub async fn connect_and_run(
     // (checked in main before the agent starts).
     let use_tls = cfg.wants_tls();
     if use_tls {
-        let mut root_store = rumqttc::tokio_rustls::rustls::RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let tls_config = crate::tls::client_config(crate::tls::webpki_roots(), post_quantum);
         options.set_transport(rumqttc::Transport::tls_with_config(
-            rumqttc::TlsConfiguration::Rustls(Arc::new(tls_client_config(root_store))),
+            rumqttc::TlsConfiguration::Rustls(Arc::new(tls_config)),
         ));
-        info!("MQTT TLS enabled");
+        info!(post_quantum, "MQTT TLS enabled");
     } else {
         warn!("MQTT over plain TCP (allow_plaintext_mqtt is set)");
     }
 
     let (client, mut eventloop) = AsyncClient::new(options, 64);
+    // One budget for DNS + TCP + TLS + CONNACK, the same as each fallback
+    // probe handshake gets, so a post-quantum handshake too slow for the
+    // real connect is also too slow for the probe (rumqttc's default is 5 s).
+    eventloop
+        .network_options
+        .set_connection_timeout(crate::tls::PROBE_TIMEOUT.as_secs());
 
     // Poll the eventloop in a background task — rumqttc requires continuous polling
     // to process both outgoing publishes and incoming packets.
@@ -238,6 +247,7 @@ pub async fn connect_and_run(
     info!(host = %cfg.host, port = cfg.port, tls = use_tls, client_id = %cfg.client_id, "connecting to MQTT...");
 
     let mut pending: HashMap<String, TunnelPrep> = HashMap::new();
+    *connacked = false;
 
     loop {
         tokio::select! {
@@ -249,6 +259,7 @@ pub async fn connect_and_run(
                     }
                     Some(Ok(Event::Incoming(Packet::ConnAck(_)))) => {
                         info!("MQTT connected");
+                        *connacked = true;
                         client.subscribe(&cmd_topic, QoS::AtLeastOnce).await?;
                         // Publish online presence.
                         client
@@ -310,7 +321,8 @@ pub async fn connect_and_run(
                     Some(Err(e)) => {
                         error!("MQTT connection error: {e}");
                         el_task.abort();
-                        bail!("MQTT connection error: {e}");
+                        // Keep the ConnectionError downcastable for the agent.
+                        return Err(anyhow::Error::new(e).context("MQTT connection error"));
                     }
                 }
             }
@@ -741,6 +753,9 @@ pub async fn current_shadow(
         "type": "shadow",
         "tunnels": tunnels,
         "keepalive_secs": keepalive_secs,
+        // Whether MQTT uses post-quantum key exchange right now (false when
+        // conn fell back to classical, or MQTT isn't TLS).
+        "tls_pq": crate::tls::pq_active(),
     });
     let root_version = varlink_get_root_version(avocadoctl_socket).await;
     if let Some(v) = root_version {
@@ -1382,31 +1397,31 @@ mod tests {
     #[tokio::test]
     async fn mqtt_tls_negotiates_x25519mlkem768() {
         use rumqttc::tokio_rustls::{TlsAcceptor, TlsConnector, rustls};
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default(); // server side
 
         let cert = rcgen::generate_simple_self_signed(vec!["broker.test".into()]).unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.cert.der().clone()).unwrap();
-        let server_cfg = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![cert.cert.der().clone()],
-                rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into()),
-            )
-            .unwrap();
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert.cert.der().clone()],
+                    rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into()),
+                )
+                .unwrap(),
+        );
 
         let (c, s) = tokio::io::duplex(64 * 1024);
+        let acceptor = TlsAcceptor::from(server_cfg.clone());
         let server = tokio::spawn(async move {
-            let tls = TlsAcceptor::from(Arc::new(server_cfg))
-                .accept(s)
-                .await
-                .unwrap();
+            let tls = acceptor.accept(s).await.unwrap();
             tls.get_ref()
                 .1
                 .negotiated_key_exchange_group()
                 .map(|g| g.name())
         });
-        let client = TlsConnector::from(Arc::new(tls_client_config(roots)))
+        let client = TlsConnector::from(Arc::new(crate::tls::client_config(roots.clone(), true)))
             .connect("broker.test".try_into().unwrap(), c)
             .await
             .unwrap();
@@ -1421,6 +1436,24 @@ mod tests {
         assert_eq!(
             server.await.unwrap(),
             Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+
+        // The classical fallback config against the same server: X25519.
+        let (c, s) = tokio::io::duplex(64 * 1024);
+        let acceptor = TlsAcceptor::from(server_cfg);
+        let server = tokio::spawn(async move { acceptor.accept(s).await.unwrap() });
+        let client = TlsConnector::from(Arc::new(crate::tls::client_config(roots, false)))
+            .connect("broker.test".try_into().unwrap(), c)
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(
+            client
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|g| g.name()),
+            Some(rustls::NamedGroup::X25519)
         );
     }
 
@@ -1496,6 +1529,44 @@ mod tests {
         assert_eq!(rv, None);
         assert!(shadow.get("root_version").is_none());
         assert_eq!(shadow["runtime_name"], "from-config");
+    }
+
+    #[test]
+    fn the_agent_can_see_the_connection_error_through_the_context() {
+        // connect_and_run wraps it as `anyhow::Error::new(e).context(..)`.
+        let e = anyhow::Error::new(rumqttc::ConnectionError::NetworkTimeout)
+            .context("MQTT connection error");
+        assert!(
+            e.downcast_ref::<rumqttc::ConnectionError>()
+                .is_some_and(worth_pq_probe)
+        );
+    }
+
+    #[test]
+    fn only_tls_phase_failures_are_worth_a_pq_probe() {
+        use rumqttc::{ConnectionError as E, TlsError};
+        let io = |k| std::io::Error::new(k, "x");
+        // What rumqttc really returns for a reset or a certificate error.
+        assert!(worth_pq_probe(&E::Tls(TlsError::Io(io(
+            std::io::ErrorKind::ConnectionReset
+        )))));
+        assert!(worth_pq_probe(&E::Tls(TlsError::Io(io(
+            std::io::ErrorKind::InvalidData
+        )))));
+        assert!(worth_pq_probe(&E::NetworkTimeout));
+        // TCP never connected, or the broker refused the login.
+        assert!(!worth_pq_probe(&E::Io(io(
+            std::io::ErrorKind::ConnectionRefused
+        ))));
+        assert!(!worth_pq_probe(&E::ConnectionRefused(
+            rumqttc::ConnectReturnCode::NotAuthorized
+        )));
+    }
+
+    #[tokio::test]
+    async fn the_shadow_says_whether_mqtt_uses_post_quantum() {
+        let (shadow, _) = current_shadow("unix:/nonexistent/ctl.sock", true, 30, &None).await;
+        assert!(shadow["tls_pq"].is_boolean(), "{shadow}");
     }
 
     #[tokio::test]

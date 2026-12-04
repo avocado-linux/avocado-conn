@@ -236,8 +236,32 @@ fn transient(code: &str, message: impl Into<String>) -> AttemptError {
     }
 }
 
+/// Whether claim attempt `attempt` offers post-quantum key exchange. After
+/// [`crate::tls::FALLBACK_AFTER`] consecutive network errors in a row, every
+/// other attempt is classical, in case a firewall drops the larger
+/// post-quantum ClientHello; the rest keep trying post-quantum.
+fn claim_uses_pq(enabled: bool, network_failures: u32, attempt: u32) -> bool {
+    enabled && (network_failures < crate::tls::FALLBACK_AFTER || attempt % 2 == 1)
+}
+
+/// The claim HTTP client: its own rustls config, so one attempt can be
+/// classical while the process default stays post-quantum. Same roots and
+/// hostname verification as reqwest's built-in rustls setup.
+fn claim_client(post_quantum: bool) -> reqwest::Result<reqwest::Client> {
+    let mut tls = crate::tls::client_config(crate::tls::webpki_roots(), post_quantum);
+    // reqwest sets ALPN itself only for its own config; keep it for parity.
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .use_preconfigured_tls(tls)
+        .build()
+}
+
 /// Execute a single claim attempt against the API.
-async fn claim_once(config: &AgentConfig) -> Result<ClaimedState, AttemptError> {
+async fn claim_once(
+    config: &AgentConfig,
+    post_quantum: bool,
+) -> Result<ClaimedState, AttemptError> {
     let token = config
         .claim_token
         .as_deref()
@@ -251,10 +275,8 @@ async fn claim_once(config: &AgentConfig) -> Result<ClaimedState, AttemptError> 
     let fingerprint = device_id::resolve_device_id(source)
         .map_err(|e| permanent("device_id_resolution_failed", e.to_string()))?;
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| transient("client_build_failed", e.to_string()))?;
+    let client =
+        claim_client(post_quantum).map_err(|e| transient("client_build_failed", e.to_string()))?;
 
     let url = format!("{}/api/device/claim", config.api_url);
     info!(url = %url, fingerprint = %fingerprint, "attempting device claim");
@@ -333,9 +355,21 @@ async fn claim_once(config: &AgentConfig) -> Result<ClaimedState, AttemptError> 
 ///   503); falls back to jittered backoff otherwise (5s → 300s, ±20%).
 pub async fn claim_with_retry(config: &AgentConfig) -> Result<ClaimedState, PermanentClaimError> {
     let mut attempt: u32 = 0;
+    let mut network_failures: u32 = 0;
     loop {
         attempt += 1;
-        match claim_once(config).await {
+        let pq = claim_uses_pq(config.tls_post_quantum, network_failures, attempt);
+        if !pq && config.tls_post_quantum {
+            info!(attempt, "claim attempt with classical TLS key exchange");
+        }
+        let result = claim_once(config, pq).await;
+        network_failures = match &result {
+            Err(AttemptError::Transient { code, .. }) if code == "network_error" => {
+                network_failures + 1
+            }
+            _ => 0,
+        };
+        match result {
             Ok(state) => return Ok(state),
             Err(AttemptError::Permanent(e)) => {
                 error!(
@@ -375,6 +409,26 @@ pub async fn claim_with_retry(config: &AgentConfig) -> Result<ClaimedState, Perm
 mod tests {
     use super::*;
     use reqwest::header::HeaderValue;
+
+    #[test]
+    fn claim_alternates_to_classical_after_repeated_network_errors() {
+        assert!(claim_uses_pq(true, 0, 1));
+        assert!(claim_uses_pq(true, 2, 3));
+        // After 3 network errors: even attempts classical, odd ones PQ.
+        assert!(!claim_uses_pq(true, 3, 4));
+        assert!(claim_uses_pq(true, 4, 5));
+        assert!(!claim_uses_pq(true, 5, 6));
+        // Turned off in config: never PQ.
+        assert!(!claim_uses_pq(false, 0, 1));
+    }
+
+    #[test]
+    fn the_claim_client_takes_our_tls_config() {
+        // A rustls type mismatch would make reqwest fail with "Unknown TLS
+        // backend", which claim treats as transient and retries forever.
+        assert!(claim_client(true).is_ok());
+        assert!(claim_client(false).is_ok());
+    }
 
     fn classify_status(status: u16) -> AttemptError {
         classify(
