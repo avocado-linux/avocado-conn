@@ -360,11 +360,14 @@ pub async fn connect_and_run(
                 // A shadow queued earlier (e.g. during an outage) is refreshed
                 // now, so it can't overwrite newer state such as tls_pq.
                 let queued = if is_shadow(&queued) {
+                    // No runtime fallback here: if avocadoctl doesn't answer,
+                    // the queued (newer, e.g. post-update) runtime must stay
+                    // rather than be replaced by the one cached at connect.
                     let (fresh, _) = current_shadow(
                         avocadoctl_socket,
                         rat_available.load(Ordering::Relaxed),
                         keepalive_secs,
-                        &runtime,
+                        &None,
                     )
                     .await;
                     refreshed_shadow(&queued, fresh)
@@ -1635,6 +1638,18 @@ mod tests {
             out["root_version"], 2,
             "queued root version still delivered"
         );
+    }
+
+    #[tokio::test]
+    async fn refreshing_with_avocadoctl_down_keeps_the_queued_runtime() {
+        // An update queued runtime B; avocadoctl is down at publish time.
+        let queued = r#"{"type":"shadow","runtime_name":"B","runtime_version":"2"}"#;
+        // The refresh path calls current_shadow without a runtime fallback.
+        let (fresh, _) = current_shadow("unix:/nonexistent/ctl.sock", true, 30, &None).await;
+        let out: serde_json::Value =
+            serde_json::from_str(&refreshed_shadow(queued, fresh)).unwrap();
+        assert_eq!(out["runtime_name"], "B");
+        assert_eq!(out["runtime_version"], "2");
     }
 
     #[test]
