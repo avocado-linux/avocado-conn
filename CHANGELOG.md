@@ -49,9 +49,10 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - Messages queued while MQTT is down (e.g. `tunnel_close` from the expiry
   watchdog, local handler events) are kept until a connection is up.
   Before, a reconnect attempt that failed could take one and lose it.
-- A shadow queued while MQTT was down is refreshed when it's published,
-  so it can't overwrite newer state; a value the fresh read misses (e.g.
-  the root version while avocadoctl is down) keeps its queued value.
+- A shadow queued while MQTT was down is rebuilt when it's published, so
+  it can't overwrite newer state. If avocadoctl doesn't answer, a shadow
+  carries the last root version and runtime conn read successfully, never
+  an older value.
 
 ### Added
 

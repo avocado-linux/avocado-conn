@@ -122,18 +122,6 @@ fn is_shadow(msg: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(msg).is_ok_and(|v| v["type"] == "shadow")
 }
 
-/// A queued shadow updated with a fresh one: fresh values win, and a field
-/// the fresh reads couldn't fill (e.g. `root_version` while avocadoctl is
-/// down) keeps its queued value, so nothing the watchdog already counts as
-/// reported is lost.
-fn refreshed_shadow(queued: &str, fresh: serde_json::Value) -> String {
-    let mut out: serde_json::Value = serde_json::from_str(queued).unwrap_or_default();
-    if let (Some(out), serde_json::Value::Object(fresh)) = (out.as_object_mut(), fresh) {
-        out.extend(fresh);
-    }
-    out.to_string()
-}
-
 /// Whether a failed MQTT connect is worth a post-quantum handshake probe
 /// ([`crate::tls::pq_handshake_blocked`]): a TLS-phase error (rumqttc reports
 /// every handshake failure, certificate errors included, as `Tls(Io)`) or a
@@ -357,20 +345,18 @@ pub async fn connect_and_run(
                 }
             }
             Some(queued) = outbox.recv(), if *connacked => {
-                // A shadow queued earlier (e.g. during an outage) is refreshed
-                // now, so it can't overwrite newer state such as tls_pq.
+                // A shadow queued earlier (e.g. during an outage) is rebuilt
+                // now from the newest metadata (see current_shadow), so it
+                // can't overwrite newer state such as tls_pq or the runtime.
                 let queued = if is_shadow(&queued) {
-                    // No runtime fallback here: if avocadoctl doesn't answer,
-                    // the queued (newer, e.g. post-update) runtime must stay
-                    // rather than be replaced by the one cached at connect.
                     let (fresh, _) = current_shadow(
                         avocadoctl_socket,
                         rat_available.load(Ordering::Relaxed),
                         keepalive_secs,
-                        &None,
+                        &runtime,
                     )
                     .await;
-                    refreshed_shadow(&queued, fresh)
+                    fresh.to_string()
                 } else {
                     queued
                 };
@@ -775,10 +761,38 @@ async fn handle_server_message(
     }
 }
 
+/// The last successful avocadoctl reads, per socket: (root version, runtime).
+type LastMetadata = (Option<u64>, Option<RuntimeConfig>);
+static LAST_METADATA: Mutex<Option<HashMap<String, LastMetadata>>> = Mutex::new(None);
+
+/// Record the reads that succeeded, and return each read or, if it failed,
+/// the last successful one. A shadow therefore always carries the newest
+/// metadata conn has seen, so no shadow (queued or fresh) can report an
+/// older value than one already reported because avocadoctl was briefly down.
+fn remember_metadata(
+    socket: &str,
+    root_version: Option<u64>,
+    runtime: Option<RuntimeConfig>,
+) -> LastMetadata {
+    let mut guard = LAST_METADATA.lock().unwrap_or_else(|e| e.into_inner());
+    let last = guard
+        .get_or_insert_with(HashMap::new)
+        .entry(socket.to_string())
+        .or_default();
+    if root_version.is_some() {
+        last.0 = root_version;
+    }
+    if runtime.is_some() {
+        last.1 = runtime;
+    }
+    last.clone()
+}
+
 /// The device shadow, built from fresh avocadoctl reads so a root version or
 /// runtime that changed since conn started (an update, a TUF root walk, a
-/// local avocadoctl run) is never reported stale. `runtime_fallback` (from
-/// the config) is used when avocadoctl can't report the active runtime.
+/// local avocadoctl run) is never reported stale. A failed read uses the last
+/// successful one; `runtime_fallback` (from the config) is used only when
+/// avocadoctl has never reported the active runtime.
 /// Returns the shadow and the root version in it.
 pub async fn current_shadow(
     avocadoctl_socket: &str,
@@ -796,11 +810,14 @@ pub async fn current_shadow(
         // a broker without ML-KEM negotiates X25519 while this stays true.
         "tls_pq": crate::tls::pq_active(),
     });
-    let root_version = varlink_get_root_version(avocadoctl_socket).await;
+    let (root_version, runtime) = remember_metadata(
+        avocadoctl_socket,
+        varlink_get_root_version(avocadoctl_socket).await,
+        varlink_get_active_runtime(avocadoctl_socket).await,
+    );
     if let Some(v) = root_version {
         shadow["root_version"] = serde_json::json!(v);
     }
-    let runtime = varlink_get_active_runtime(avocadoctl_socket).await;
     if let Some(rt) = runtime.as_ref().or(runtime_fallback.as_ref()) {
         shadow["runtime_id"] = serde_json::json!(rt.id);
         shadow["runtime_name"] = serde_json::json!(rt.name);
@@ -1622,34 +1639,32 @@ mod tests {
     }
 
     #[test]
-    fn a_queued_shadow_is_refreshed_but_keeps_what_the_fresh_read_missed() {
+    fn only_shadows_are_rebuilt_from_the_outbox() {
         assert!(is_shadow(r#"{"type":"shadow"}"#));
         assert!(!is_shadow(r#"{"type":"tunnel_close","tunnel_id":"t1"}"#));
         assert!(!is_shadow("not json"));
-
-        let queued = r#"{"type":"shadow","tls_pq":true,"tunnels":false,"root_version":2}"#;
-        // Fresh: classical now, rat up, but avocadoctl didn't answer.
-        let fresh = serde_json::json!({"type":"shadow","tls_pq":false,"tunnels":true});
-        let out: serde_json::Value =
-            serde_json::from_str(&refreshed_shadow(queued, fresh)).unwrap();
-        assert_eq!(out["tls_pq"], false, "fresh wins");
-        assert_eq!(out["tunnels"], true);
-        assert_eq!(
-            out["root_version"], 2,
-            "queued root version still delivered"
-        );
     }
 
     #[tokio::test]
-    async fn refreshing_with_avocadoctl_down_keeps_the_queued_runtime() {
-        // An update queued runtime B; avocadoctl is down at publish time.
-        let queued = r#"{"type":"shadow","runtime_name":"B","runtime_version":"2"}"#;
-        // The refresh path calls current_shadow without a runtime fallback.
-        let (fresh, _) = current_shadow("unix:/nonexistent/ctl.sock", true, 30, &None).await;
-        let out: serde_json::Value =
-            serde_json::from_str(&refreshed_shadow(queued, fresh)).unwrap();
-        assert_eq!(out["runtime_name"], "B");
-        assert_eq!(out["runtime_version"], "2");
+    async fn a_failed_read_reports_the_last_successful_metadata() {
+        let root = Arc::new(std::sync::atomic::AtomicU64::new(2));
+        let socket = fake_avocadoctl("shadow-last", root);
+        // A successful read: root 2, runtime "dev".
+        current_shadow(&socket, true, 30, &None).await;
+
+        // avocadoctl goes away. The config fallback is older than what was
+        // read, so it must not win either.
+        let dir = socket.trim_start_matches("unix:");
+        std::fs::remove_file(dir).unwrap();
+        let cfg_rt = Some(RuntimeConfig {
+            id: None,
+            name: Some("from-config".into()),
+            version: None,
+        });
+        let (shadow, rv) = current_shadow(&socket, true, 30, &cfg_rt).await;
+        assert_eq!(rv, Some(2));
+        assert_eq!(shadow["root_version"], 2);
+        assert_eq!(shadow["runtime_name"], "dev");
     }
 
     #[test]
