@@ -109,9 +109,29 @@ fn tunnel_ack_and_configure(tunnel_id: &str, prep: &TunnelPrep, cfg: &TunnelConf
         "device_endpoint_port": prep.listen_port,
         "device_proxy_port": cfg.device_proxy_port,
         "cidr_blocks": cfg.cidr_blocks,
+        // This device forwards a `preshared_key` in tunnel_established to
+        // rat. Older conn versions ignore one, so Connect only sends a PSK
+        // to devices that say this.
+        "tunnel_psk": true,
     })
     .to_string();
     vec![ack, configure]
+}
+
+fn is_shadow(msg: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(msg).is_ok_and(|v| v["type"] == "shadow")
+}
+
+/// Whether a failed MQTT connect is worth a post-quantum handshake probe
+/// ([`crate::tls::pq_handshake_blocked`]): a TLS-phase error (rumqttc reports
+/// every handshake failure, certificate errors included, as `Tls(Io)`) or a
+/// connect timeout (which covers a stalled handshake). TCP errors and MQTT
+/// refusals can't be key exchange.
+pub fn worth_pq_probe(e: &rumqttc::ConnectionError) -> bool {
+    matches!(
+        e,
+        rumqttc::ConnectionError::Tls(_) | rumqttc::ConnectionError::NetworkTimeout
+    )
 }
 
 /// Largest MQTT packet accepted or sent. Fits both brokers Connect runs:
@@ -137,10 +157,11 @@ pub async fn connect_and_run(
     runtime: Option<RuntimeConfig>,
     avocadoctl_socket: &str,
     local_handler: Option<&tokio::sync::mpsc::Sender<String>>,
+    post_quantum: bool,
+    connacked: &mut bool,
 ) -> Result<()> {
-    // Read root version from avocadoctl (best-effort, don't fail if unavailable)
-    let root_version = varlink_get_root_version(avocadoctl_socket).await;
-    if let Some(v) = root_version {
+    // Root version: logged here; every shadow re-reads it (current_shadow).
+    if let Some(v) = varlink_get_root_version(avocadoctl_socket).await {
         info!(root_version = v, "read root.json version from avocadoctl");
     }
     // Query active runtime from avocadoctl (overrides config if available)
@@ -179,21 +200,26 @@ pub async fn connect_and_run(
     ));
 
     // TLS: explicit from claim response, or auto-detect by port (8883 = TLS).
-    let use_tls = cfg.tls.unwrap_or(cfg.port == 8883);
+    // Plain TCP only reaches here with the device-side allow_plaintext_mqtt
+    // (checked in main before the agent starts).
+    let use_tls = cfg.wants_tls();
     if use_tls {
-        use rumqttc::tokio_rustls::rustls;
-        let mut root_store = rustls::RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls_config = rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
+        let tls_config = crate::tls::client_config(crate::tls::webpki_roots(), post_quantum);
         options.set_transport(rumqttc::Transport::tls_with_config(
             rumqttc::TlsConfiguration::Rustls(Arc::new(tls_config)),
         ));
-        info!("MQTT TLS enabled");
+        info!(post_quantum, "MQTT TLS enabled");
+    } else {
+        warn!("MQTT over plain TCP (allow_plaintext_mqtt is set)");
     }
 
     let (client, mut eventloop) = AsyncClient::new(options, 64);
+    // One budget for DNS + TCP + TLS + CONNACK, the same as each fallback
+    // probe handshake gets, so a post-quantum handshake too slow for the
+    // real connect is also too slow for the probe (rumqttc's default is 5 s).
+    eventloop
+        .network_options
+        .set_connection_timeout(crate::tls::PROBE_TIMEOUT.as_secs());
 
     // Poll the eventloop in a background task — rumqttc requires continuous polling
     // to process both outgoing publishes and incoming packets.
@@ -225,6 +251,7 @@ pub async fn connect_and_run(
     info!(host = %cfg.host, port = cfg.port, tls = use_tls, client_id = %cfg.client_id, "connecting to MQTT...");
 
     let mut pending: HashMap<String, TunnelPrep> = HashMap::new();
+    *connacked = false;
 
     loop {
         tokio::select! {
@@ -236,25 +263,20 @@ pub async fn connect_and_run(
                     }
                     Some(Ok(Event::Incoming(Packet::ConnAck(_)))) => {
                         info!("MQTT connected");
+                        *connacked = true;
                         client.subscribe(&cmd_topic, QoS::AtLeastOnce).await?;
                         // Publish online presence.
                         client
                             .publish(&presence_topic, QoS::AtMostOnce, false, [0x01u8])
                             .await?;
                         // Send device shadow: capabilities + config + runtime + tuf reported on every connect.
-                        let mut shadow = serde_json::json!({
-                            "type": "shadow",
-                            "tunnels": rat_available.load(Ordering::Relaxed),
-                            "keepalive_secs": keepalive_secs,
-                        });
-                        if let Some(rt) = &runtime {
-                            shadow["runtime_id"] = serde_json::json!(rt.id);
-                            shadow["runtime_name"] = serde_json::json!(rt.name);
-                            shadow["runtime_version"] = serde_json::json!(rt.version);
-                        }
-                        if let Some(v) = root_version {
-                            shadow["root_version"] = serde_json::json!(v);
-                        }
+                        let (shadow, _) = current_shadow(
+                            avocadoctl_socket,
+                            rat_available.load(Ordering::Relaxed),
+                            keepalive_secs,
+                            &runtime,
+                        )
+                        .await;
                         client
                             .publish(&event_topic, QoS::AtLeastOnce, false, shadow.to_string())
                             .await?;
@@ -303,11 +325,16 @@ pub async fn connect_and_run(
                     Some(Err(e)) => {
                         error!("MQTT connection error: {e}");
                         el_task.abort();
-                        bail!("MQTT connection error: {e}");
+                        // Keep the ConnectionError downcastable for the agent.
+                        return Err(anyhow::Error::new(e).context("MQTT connection error"));
                     }
                 }
             }
-            Some(event) = handler_events.recv() => {
+            // The outbox and handler events are read only after ConnAck.
+            // Before that, a publish goes into this attempt's rumqttc queue,
+            // which is dropped if the attempt fails, so a message queued
+            // during an outage (e.g. a tunnel_close) would be lost.
+            Some(event) = handler_events.recv(), if *connacked => {
                 if let Err(e) = client
                     .publish(&event_topic, QoS::AtLeastOnce, false, event)
                     .await
@@ -317,7 +344,22 @@ pub async fn connect_and_run(
                     bail!("handler event publish failed: {e}");
                 }
             }
-            Some(queued) = outbox.recv() => {
+            Some(queued) = outbox.recv(), if *connacked => {
+                // A shadow queued earlier (e.g. during an outage) is rebuilt
+                // now from the newest metadata (see current_shadow), so it
+                // can't overwrite newer state such as tls_pq or the runtime.
+                let queued = if is_shadow(&queued) {
+                    let (fresh, _) = current_shadow(
+                        avocadoctl_socket,
+                        rat_available.load(Ordering::Relaxed),
+                        keepalive_secs,
+                        &runtime,
+                    )
+                    .await;
+                    fresh.to_string()
+                } else {
+                    queued
+                };
                 if let Err(e) = client
                     .publish(&event_topic, QoS::AtLeastOnce, false, queued)
                     .await
@@ -508,29 +550,6 @@ async fn handle_server_message(
                     {
                         Ok(()) => {
                             info!("runtime update applied successfully");
-                            // Re-read root version and active runtime after update, send updated shadow
-                            let new_rv = varlink_get_root_version(&socket).await;
-                            let new_rt = varlink_get_active_runtime(&socket).await;
-                            let mut shadow = serde_json::json!({
-                                "type": "shadow",
-                                "tunnels": rat.load(Ordering::Relaxed),
-                                "keepalive_secs": keepalive,
-                            });
-                            if let Some(v) = new_rv {
-                                info!(root_version = v, "re-read root version after update");
-                                shadow["root_version"] = serde_json::json!(v);
-                            }
-                            if let Some(ref rt) = new_rt {
-                                info!(runtime_name = ?rt.name, runtime_version = ?rt.version, "re-read active runtime after update");
-                                shadow["runtime_id"] = serde_json::json!(rt.id);
-                                shadow["runtime_name"] = serde_json::json!(rt.name);
-                                shadow["runtime_version"] = serde_json::json!(rt.version);
-                            } else if let Some(rt) = &runtime_clone {
-                                shadow["runtime_id"] = serde_json::json!(rt.id);
-                                shadow["runtime_name"] = serde_json::json!(rt.name);
-                                shadow["runtime_version"] = serde_json::json!(rt.version);
-                            }
-                            let _ = tx.send(shadow.to_string());
                             serde_json::json!({"type": "update_result", "success": true})
                         }
                         Err(e) => {
@@ -538,6 +557,12 @@ async fn handle_server_message(
                             serde_json::json!({"type": "update_result", "success": false, "error": e.to_string()})
                         }
                     };
+                    // Re-read after success *and* failure: a failed update may
+                    // still have walked the TUF root forward.
+                    let (shadow, rv) =
+                        current_shadow(&socket, rat.load(Ordering::Relaxed), keepalive, &runtime_clone).await;
+                    info!(root_version = ?rv, "re-read root version and runtime after update");
+                    let _ = tx.send(shadow.to_string());
                     let _ = tx.send(event.to_string());
                     }
                 }));
@@ -628,9 +653,22 @@ async fn handle_server_message(
             let relay_node_address = msg["relay_node_address"].as_str().unwrap_or("");
             let server_listen_port = msg["server_listen_port"].as_u64().unwrap_or(0) as u16;
 
+            // Optional per-tunnel WireGuard PSK from Connect: mixes a
+            // symmetric secret into the handshake so a future quantum attack
+            // on X25519 alone can't decrypt recorded tunnel traffic. Absent:
+            // no PSK, as before. Malformed: don't open the tunnel, since the
+            // relay already expects a PSK and the handshake would fail.
+            let preshared_key = match parse_preshared_key(&msg["preshared_key"]) {
+                Ok(psk) => psk,
+                Err(e) => {
+                    error!(tunnel_id, "not opening tunnel: {e:#}");
+                    return vec![tunnel_close_msg(&tunnel_id)];
+                }
+            };
+
             let ttl_secs = remaining_ttl_secs(&prep.expires_at);
 
-            let open_req = serde_json::json!({
+            let mut open_req = serde_json::json!({
                 "command": "open",
                 "id": tunnel_id,
                 "interface": {
@@ -649,6 +687,9 @@ async fn handle_server_message(
                 },
                 "ttl_secs": ttl_secs,
             });
+            if let Some(psk) = preshared_key {
+                open_req["peer"]["preshared_key"] = serde_json::Value::String(psk);
+            }
 
             if let Err(e) = rat_call(cfg, &open_req).await {
                 error!(tunnel_id, "rat open failed: {e:#}");
@@ -720,11 +761,110 @@ async fn handle_server_message(
     }
 }
 
+/// The last successful avocadoctl reads, per socket: (root version, runtime).
+type LastMetadata = (Option<u64>, Option<RuntimeConfig>);
+static LAST_METADATA: Mutex<Option<HashMap<String, LastMetadata>>> = Mutex::new(None);
+
+/// avocadoctl metadata reads run one at a time (each is bounded by
+/// `VARLINK_METADATA_TIMEOUT`), so they complete in the order they were
+/// issued and the last value cached is always the newest one read. Every
+/// successful read, wherever it's made, updates the cache.
+static VARLINK_METADATA_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Record the reads that succeeded (`None` records nothing) and return the
+/// newest cached values. A shadow therefore always carries the newest
+/// metadata conn has seen, so no shadow (queued or fresh) can report an
+/// older value than one already reported because avocadoctl was briefly down.
+fn remember_metadata(
+    socket: &str,
+    root_version: Option<u64>,
+    runtime: Option<RuntimeConfig>,
+) -> LastMetadata {
+    let mut guard = LAST_METADATA.lock().unwrap_or_else(|e| e.into_inner());
+    let last = guard
+        .get_or_insert_with(HashMap::new)
+        .entry(socket.to_string())
+        .or_default();
+    if root_version.is_some() {
+        last.0 = root_version;
+    }
+    if runtime.is_some() {
+        last.1 = runtime;
+    }
+    last.clone()
+}
+
+/// The device shadow, built from fresh avocadoctl reads so a root version or
+/// runtime that changed since conn started (an update, a TUF root walk, a
+/// local avocadoctl run) is never reported stale. A failed read uses the last
+/// successful one; `runtime_fallback` (from the config) is used only when
+/// avocadoctl has never reported the active runtime.
+/// Returns the shadow and the root version in it.
+pub async fn current_shadow(
+    avocadoctl_socket: &str,
+    tunnels: bool,
+    keepalive_secs: u64,
+    runtime_fallback: &Option<RuntimeConfig>,
+) -> (serde_json::Value, Option<u64>) {
+    let mut shadow = serde_json::json!({
+        "type": "shadow",
+        "tunnels": tunnels,
+        "keepalive_secs": keepalive_secs,
+        // Whether MQTT *offers* post-quantum key exchange right now: false
+        // after the classical fallback, with tls_post_quantum = false, or
+        // without TLS. Not the negotiated group (rumqttc doesn't expose it):
+        // a broker without ML-KEM negotiates X25519 while this stays true.
+        "tls_pq": crate::tls::pq_active(),
+    });
+    // Each helper caches its own successful read; a failed one falls back
+    // to the newest value cached by any earlier read.
+    // Only read the cache here: re-caching this call's own values could
+    // put back an older one a concurrent read has already replaced.
+    varlink_get_root_version(avocadoctl_socket).await;
+    varlink_get_active_runtime(avocadoctl_socket).await;
+    let (root_version, runtime) = remember_metadata(avocadoctl_socket, None, None);
+    if let Some(v) = root_version {
+        shadow["root_version"] = serde_json::json!(v);
+    }
+    if let Some(rt) = runtime.as_ref().or(runtime_fallback.as_ref()) {
+        shadow["runtime_id"] = serde_json::json!(rt.id);
+        shadow["runtime_name"] = serde_json::json!(rt.name);
+        shadow["runtime_version"] = serde_json::json!(rt.version);
+    }
+    (shadow, root_version)
+}
+
 /// Query the device's root.json version via avocadoctl's varlink Show method.
 ///
 /// Returns `Some(version)` if root.json exists, `None` if unavailable.
 /// Best-effort — failures are logged but don't prevent startup.
 pub async fn varlink_get_root_version(socket_addr: &str) -> Option<u64> {
+    let _serial = VARLINK_METADATA_LOCK.lock().await;
+    let v = with_varlink_deadline("root version", read_root_version(socket_addr)).await;
+    remember_metadata(socket_addr, v, None);
+    v
+}
+
+/// How long one avocadoctl metadata call may take. These calls run on the
+/// MQTT event loop (ConnAck) and in the shadow watchdog, so a hung
+/// avocadoctl must not stall either: past the deadline the value counts as
+/// unavailable and callers use their existing fallback.
+const VARLINK_METADATA_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn with_varlink_deadline<T>(
+    what: &str,
+    call: impl std::future::Future<Output = Option<T>>,
+) -> Option<T> {
+    match tokio::time::timeout(VARLINK_METADATA_TIMEOUT, call).await {
+        Ok(v) => v,
+        Err(_) => {
+            warn!("varlink {what}: avocadoctl did not answer within {VARLINK_METADATA_TIMEOUT:?}");
+            None
+        }
+    }
+}
+
+async fn read_root_version(socket_addr: &str) -> Option<u64> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let path = socket_addr.strip_prefix("unix:").unwrap_or(socket_addr);
@@ -732,7 +872,9 @@ pub async fn varlink_get_root_version(socket_addr: &str) -> Option<u64> {
     let mut stream = match tokio::net::UnixStream::connect(path).await {
         Ok(s) => s,
         Err(e) => {
-            warn!("varlink root version: failed to connect to {path}: {e}");
+            // debug: the shadow watchdog polls this every 30s, and a device
+            // without avocadoctl would otherwise warn forever.
+            tracing::debug!("varlink root version: failed to connect to {path}: {e}");
             return None;
         }
     };
@@ -767,6 +909,13 @@ pub async fn varlink_get_root_version(socket_addr: &str) -> Option<u64> {
 /// or `None` if unavailable. Best-effort — failures are logged but don't
 /// prevent startup.
 pub async fn varlink_get_active_runtime(socket_addr: &str) -> Option<RuntimeConfig> {
+    let _serial = VARLINK_METADATA_LOCK.lock().await;
+    let rt = with_varlink_deadline("active runtime", read_active_runtime(socket_addr)).await;
+    remember_metadata(socket_addr, None, rt.clone());
+    rt
+}
+
+async fn read_active_runtime(socket_addr: &str) -> Option<RuntimeConfig> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let path = socket_addr.strip_prefix("unix:").unwrap_or(socket_addr);
@@ -930,6 +1079,25 @@ async fn prepare_tunnel(tunnel_id: &str, cfg: &TunnelConfig) -> Result<TunnelPre
         expires_at: String::new(),
         tunnel_prn: String::new(),
     })
+}
+
+/// Validate the optional `preshared_key` of a `tunnel_established`: standard
+/// base64 of exactly 32 bytes (the `wg genpsk` format), passed on unchanged.
+fn parse_preshared_key(value: &serde_json::Value) -> Result<Option<String>> {
+    use base64::Engine;
+    match value {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(s) => {
+            let ok = base64::engine::general_purpose::STANDARD
+                .decode(s)
+                .is_ok_and(|b| b.len() == 32);
+            if !ok {
+                bail!("preshared_key is not base64 of 32 bytes");
+            }
+            Ok(Some(s.clone()))
+        }
+        _ => bail!("preshared_key is not a string"),
+    }
 }
 
 fn generate_wg_private_key() -> String {
@@ -1157,6 +1325,424 @@ mod tests {
                 .unwrap()
                 .starts_with("prepare_failed")
         );
+    }
+
+    /// A fake rat that answers every request with `{"ok":true}` and hands
+    /// each request it got to the test.
+    fn fake_rat(
+        name: &str,
+    ) -> (
+        std::path::PathBuf,
+        tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
+    ) {
+        let dir = std::env::temp_dir().join(format!("conn-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("rat.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((conn, _)) = listener.accept().await {
+                let (rd, mut wr) = conn.into_split();
+                let line = BufReader::new(rd)
+                    .lines()
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let _ = tx.send(serde_json::from_str(&line).unwrap());
+                wr.write_all(b"{\"ok\":true}\n").await.unwrap();
+            }
+        });
+        (sock, rx)
+    }
+
+    /// Run one tunnel_established for a prepared `t1` against `sock`.
+    async fn established(sock: &std::path::Path, extra: serde_json::Value) -> Vec<String> {
+        let cfg = crate::config::TunnelConfig {
+            rat_socket_path: sock.to_string_lossy().into(),
+            rat_timeout_secs: 5,
+            ..Default::default()
+        };
+        let mut pending = HashMap::new();
+        pending.insert(
+            "t1".to_string(),
+            TunnelPrep {
+                private_key: generate_wg_private_key(),
+                listen_port: 51000,
+                iface_name: "avot1".into(),
+                expires_at: "2030-01-01T00:00:00Z".into(),
+                tunnel_prn: String::new(),
+            },
+        );
+        let mut msg = serde_json::json!({
+            "type": "tunnel_established",
+            "tunnel_id": "t1",
+            "device_tunnel_ip": "10.100.0.2",
+            "server_public_key": "c2VydmVy",
+            "server_tunnel_ip": "10.100.0.1",
+            "relay_node_address": "192.0.2.1",
+            "server_listen_port": 51820,
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            msg[k] = v.clone();
+        }
+        let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+        handle_server_message(
+            &msg.to_string(),
+            &mut pending,
+            &cfg,
+            &Arc::new(Mutex::new(HashMap::new())),
+            &Arc::new(AtomicBool::new(true)),
+            "",
+            "",
+            None,
+            None,
+            &None,
+            "/nonexistent.sock",
+            &out_tx,
+            30,
+            None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_preshared_key_is_forwarded_to_rat_open() {
+        let (sock, mut seen) = fake_rat("psk-fwd");
+        let psk = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        assert!(
+            established(&sock, serde_json::json!({"preshared_key": psk}))
+                .await
+                .is_empty()
+        );
+        let open = seen.try_recv().unwrap();
+        assert_eq!(open["command"], "open");
+        assert_eq!(open["peer"]["preshared_key"], psk);
+        assert_eq!(open["peer"]["public_key"], "c2VydmVy");
+    }
+
+    #[tokio::test]
+    async fn without_a_preshared_key_rat_open_has_none() {
+        let (sock, mut seen) = fake_rat("psk-none");
+        assert!(established(&sock, serde_json::json!({})).await.is_empty());
+        let open = seen.try_recv().unwrap();
+        assert_eq!(open["command"], "open");
+        assert!(open["peer"].get("preshared_key").is_none(), "{open}");
+    }
+
+    #[tokio::test]
+    async fn a_malformed_preshared_key_closes_instead_of_opening() {
+        for bad in [
+            serde_json::json!("not base64!"),
+            serde_json::json!("AAECAwQ="), // 5 bytes
+            serde_json::json!(42),
+        ] {
+            let (sock, mut seen) = fake_rat("psk-bad");
+            let replies = established(&sock, serde_json::json!({"preshared_key": bad})).await;
+            assert_eq!(replies, vec![tunnel_close_msg("t1")]);
+            assert!(seen.try_recv().is_err(), "rat must not be called for {bad}");
+            // The key never reaches a log line or reply.
+            assert!(!replies[0].contains("AAECAwQ"));
+        }
+    }
+
+    #[test]
+    fn tunnel_configure_advertises_psk_support() {
+        let prep = TunnelPrep {
+            private_key: generate_wg_private_key(),
+            listen_port: 51000,
+            iface_name: "avot1".into(),
+            expires_at: String::new(),
+            tunnel_prn: String::new(),
+        };
+        let replies = tunnel_ack_and_configure("t1", &prep, &TunnelConfig::default());
+        let configure: serde_json::Value = serde_json::from_str(&replies[1]).unwrap();
+        assert_eq!(configure["tunnel_psk"], true);
+    }
+
+    /// A full TLS 1.3 handshake through the MQTT client config against a
+    /// local rustls server that also supports X25519MLKEM768: the hybrid
+    /// group must be the one negotiated, with no HelloRetryRequest.
+    #[tokio::test]
+    async fn mqtt_tls_negotiates_x25519mlkem768() {
+        use rumqttc::tokio_rustls::{TlsAcceptor, TlsConnector, rustls};
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default(); // server side
+
+        let cert = rcgen::generate_simple_self_signed(vec!["broker.test".into()]).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert.cert.der().clone()],
+                    rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into()),
+                )
+                .unwrap(),
+        );
+
+        let (c, s) = tokio::io::duplex(64 * 1024);
+        let acceptor = TlsAcceptor::from(server_cfg.clone());
+        let server = tokio::spawn(async move {
+            let tls = acceptor.accept(s).await.unwrap();
+            tls.get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|g| g.name())
+        });
+        let client = TlsConnector::from(Arc::new(crate::tls::client_config(roots.clone(), true)))
+            .connect("broker.test".try_into().unwrap(), c)
+            .await
+            .unwrap();
+        let (_, conn) = client.get_ref();
+        let group = conn.negotiated_key_exchange_group().map(|g| g.name());
+        assert_eq!(group, Some(rustls::NamedGroup::X25519MLKEM768));
+        assert_eq!(
+            conn.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+        assert_eq!(conn.handshake_kind(), Some(rustls::HandshakeKind::Full));
+        assert_eq!(
+            server.await.unwrap(),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+
+        // The classical fallback config against the same server: X25519.
+        let (c, s) = tokio::io::duplex(64 * 1024);
+        let acceptor = TlsAcceptor::from(server_cfg);
+        let server = tokio::spawn(async move { acceptor.accept(s).await.unwrap() });
+        let client = TlsConnector::from(Arc::new(crate::tls::client_config(roots, false)))
+            .connect("broker.test".try_into().unwrap(), c)
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(
+            client
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|g| g.name()),
+            Some(rustls::NamedGroup::X25519)
+        );
+    }
+
+    /// A fake avocadoctl varlink socket: RootAuthority.Show answers the
+    /// current value of `root`, Runtimes.List one active runtime.
+    fn fake_avocadoctl(name: &str, root: Arc<std::sync::atomic::AtomicU64>) -> String {
+        use tokio::io::AsyncReadExt;
+        let dir = std::env::temp_dir().join(format!("conn-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("avocadoctl.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut conn, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                conn.read_to_end(&mut buf).await.unwrap();
+                let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                let req: serde_json::Value = serde_json::from_slice(&buf[..end]).unwrap();
+                let resp = match req["method"].as_str().unwrap() {
+                    "org.avocado.RootAuthority.Show" => serde_json::json!({"parameters": {
+                        "authority": {"version": root.load(Ordering::SeqCst)}}}),
+                    _ => serde_json::json!({"parameters": {"runtimes": [{
+                        "id": "rt1", "active": true,
+                        "runtime": {"name": "dev", "version": "1.0"}}]}}),
+                };
+                let mut out = serde_json::to_vec(&resp).unwrap();
+                out.push(0);
+                conn.write_all(&out).await.unwrap();
+            }
+        });
+        format!("unix:{}", sock.display())
+    }
+
+    #[tokio::test]
+    async fn every_shadow_reports_the_current_root_version() {
+        let root = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let socket = fake_avocadoctl("shadow-root", root.clone());
+
+        let (shadow, rv) = current_shadow(&socket, true, 30, &None).await;
+        assert_eq!(rv, Some(1));
+        assert_eq!(shadow["root_version"], 1);
+        assert_eq!(shadow["runtime_name"], "dev");
+        assert_eq!(shadow["tunnels"], true);
+
+        // avocadoctl walks to 2.root.json behind conn's back.
+        root.store(2, Ordering::SeqCst);
+        let (shadow, rv) = current_shadow(&socket, true, 30, &None).await;
+        assert_eq!(rv, Some(2));
+        assert_eq!(shadow["root_version"], 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_avocadoctl_counts_as_unavailable() {
+        let dir = std::env::temp_dir().join(format!("conn-ctl-hung-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("avocadoctl.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        // Accept and hold every connection without answering.
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((c, _)) = listener.accept().await {
+                held.push(c);
+            }
+        });
+        let cfg_rt = Some(RuntimeConfig {
+            id: None,
+            name: Some("from-config".into()),
+            version: None,
+        });
+        let socket = format!("unix:{}", sock.display());
+        let (shadow, rv) = current_shadow(&socket, true, 30, &cfg_rt).await;
+        assert_eq!(rv, None);
+        assert!(shadow.get("root_version").is_none());
+        assert_eq!(shadow["runtime_name"], "from-config");
+    }
+
+    /// An outage: the broker accepts TCP but never answers CONNECT. A message
+    /// queued meanwhile must still be queued after the attempt fails.
+    #[tokio::test(start_paused = true)]
+    async fn messages_queued_during_a_failed_connect_are_kept() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((c, _)) = listener.accept().await {
+                held.push(c);
+            }
+        });
+        let cfg = MqttConfig {
+            host: "127.0.0.1".into(),
+            port,
+            username: "d".into(),
+            password: "p".into(),
+            client_id: "c".into(),
+            tls: Some(false),
+        };
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_ev_tx, mut ev_rx) = tokio::sync::mpsc::channel(4);
+        let (_sd_tx, mut sd_rx) = tokio::sync::watch::channel(false);
+        let close = tunnel_close_msg("t1");
+        out_tx.send(close.clone()).unwrap();
+        let mut connacked = false;
+        let result = connect_and_run(
+            &cfg,
+            30,
+            TunnelConfig::default(),
+            Arc::new(Mutex::new(HashMap::new())),
+            &mut out_rx,
+            &mut ev_rx,
+            &out_tx,
+            &mut sd_rx,
+            Arc::new(AtomicBool::new(false)),
+            "",
+            None,
+            None,
+            None,
+            "unix:/nonexistent/ctl.sock",
+            None,
+            true,
+            &mut connacked,
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(!connacked);
+        assert_eq!(out_rx.try_recv().ok(), Some(close), "tunnel_close survives");
+    }
+
+    #[test]
+    fn only_shadows_are_rebuilt_from_the_outbox() {
+        assert!(is_shadow(r#"{"type":"shadow"}"#));
+        assert!(!is_shadow(r#"{"type":"tunnel_close","tunnel_id":"t1"}"#));
+        assert!(!is_shadow("not json"));
+    }
+
+    #[tokio::test]
+    async fn any_successful_read_updates_what_a_later_shadow_reports() {
+        let root = Arc::new(std::sync::atomic::AtomicU64::new(7));
+        let socket = fake_avocadoctl("shadow-anyread", root);
+        // A read outside current_shadow, like the one before each connect.
+        assert_eq!(varlink_get_root_version(&socket).await, Some(7));
+        assert!(varlink_get_active_runtime(&socket).await.is_some());
+        std::fs::remove_file(socket.trim_start_matches("unix:")).unwrap();
+        let (shadow, rv) = current_shadow(&socket, true, 30, &None).await;
+        assert_eq!(rv, Some(7));
+        assert_eq!(shadow["runtime_name"], "dev");
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_reports_the_last_successful_metadata() {
+        let root = Arc::new(std::sync::atomic::AtomicU64::new(2));
+        let socket = fake_avocadoctl("shadow-last", root);
+        // A successful read: root 2, runtime "dev".
+        current_shadow(&socket, true, 30, &None).await;
+
+        // avocadoctl goes away. The config fallback is older than what was
+        // read, so it must not win either.
+        let dir = socket.trim_start_matches("unix:");
+        std::fs::remove_file(dir).unwrap();
+        let cfg_rt = Some(RuntimeConfig {
+            id: None,
+            name: Some("from-config".into()),
+            version: None,
+        });
+        let (shadow, rv) = current_shadow(&socket, true, 30, &cfg_rt).await;
+        assert_eq!(rv, Some(2));
+        assert_eq!(shadow["root_version"], 2);
+        assert_eq!(shadow["runtime_name"], "dev");
+    }
+
+    #[test]
+    fn the_agent_can_see_the_connection_error_through_the_context() {
+        // connect_and_run wraps it as `anyhow::Error::new(e).context(..)`.
+        let e = anyhow::Error::new(rumqttc::ConnectionError::NetworkTimeout)
+            .context("MQTT connection error");
+        assert!(
+            e.downcast_ref::<rumqttc::ConnectionError>()
+                .is_some_and(worth_pq_probe)
+        );
+    }
+
+    #[test]
+    fn only_tls_phase_failures_are_worth_a_pq_probe() {
+        use rumqttc::{ConnectionError as E, TlsError};
+        let io = |k| std::io::Error::new(k, "x");
+        // What rumqttc really returns for a reset or a certificate error.
+        assert!(worth_pq_probe(&E::Tls(TlsError::Io(io(
+            std::io::ErrorKind::ConnectionReset
+        )))));
+        assert!(worth_pq_probe(&E::Tls(TlsError::Io(io(
+            std::io::ErrorKind::InvalidData
+        )))));
+        assert!(worth_pq_probe(&E::NetworkTimeout));
+        // TCP never connected, or the broker refused the login.
+        assert!(!worth_pq_probe(&E::Io(io(
+            std::io::ErrorKind::ConnectionRefused
+        ))));
+        assert!(!worth_pq_probe(&E::ConnectionRefused(
+            rumqttc::ConnectReturnCode::NotAuthorized
+        )));
+    }
+
+    #[tokio::test]
+    async fn the_shadow_says_whether_mqtt_uses_post_quantum() {
+        let (shadow, _) = current_shadow("unix:/nonexistent/ctl.sock", true, 30, &None).await;
+        assert!(shadow["tls_pq"].is_boolean(), "{shadow}");
+    }
+
+    #[tokio::test]
+    async fn without_avocadoctl_the_shadow_uses_the_config_runtime() {
+        let cfg_rt = Some(RuntimeConfig {
+            id: Some("cfg".into()),
+            name: Some("from-config".into()),
+            version: Some("0.1".into()),
+        });
+        let (shadow, rv) = current_shadow("unix:/nonexistent/ctl.sock", false, 30, &cfg_rt).await;
+        assert_eq!(rv, None);
+        assert!(shadow.get("root_version").is_none());
+        assert_eq!(shadow["runtime_name"], "from-config");
     }
 
     #[test]

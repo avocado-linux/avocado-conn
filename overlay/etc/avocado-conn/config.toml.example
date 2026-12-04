@@ -48,6 +48,20 @@ api_url = "https://connect.example.com"
 # Required when claim_token is set.
 # device_id_source = "dmi"
 
+# MQTT runs over TLS. When the broker settings ask for plain TCP (claim
+# response tls = false, or no tls and a port other than 8883), conn uses TLS
+# to the same host instead (1883 becomes 8883), unless this is set. Set it for a
+# plain-TCP broker, e.g. local development. Plain TCP sends the device JWT
+# and tunnel keys in the clear.
+# allow_plaintext_mqtt = true
+
+# TLS offers the hybrid post-quantum key exchange X25519MLKEM768 by default.
+# If a firewall drops its larger (~1.4 KB) ClientHello, conn detects that
+# (classical handshakes work, post-quantum ones don't), falls back to
+# classical on its own and retries post-quantum hourly.
+# Set false to turn it off entirely: TLS then offers X25519, P-256, P-384.
+# tls_post_quantum = false
+
 # ---------------------------------------------------------------------------
 # Intervals
 # ---------------------------------------------------------------------------
@@ -71,7 +85,8 @@ keepalive_secs = 30
 
 # [mqtt]
 # host = "mqtt.example.com"
-# port = 1883
+# port = 8883
+# tls = true
 # username = "DEVICE_UUID"
 # password = "DEVICE_JWT"
 # client_id = "device-DEVICE_UUID"

@@ -8,6 +8,60 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- TLS uses the aws-lc-rs crypto provider instead of ring, so every MQTT and
+  API connection offers the hybrid post-quantum key exchange X25519MLKEM768
+  first. Against a server without it, the handshake falls back to X25519
+  with no extra round trip. The binary grows by about 2 MB.
+- **MQTT never runs over plain TCP unless the device opts in.** When the
+  claim response or `[mqtt]` asks for plain TCP (`tls: false`, or no `tls`
+  and a port other than 8883), conn uses TLS to the same host instead (port
+  1883 becomes 8883; any other port is kept) and logs a warning.
+  `allow_plaintext_mqtt = true` in the device config allows plain TCP, e.g.
+  for a local development broker.
+- `[mqtt]` without a `port` now means 8883 (TLS), not 1883. Set `port` and
+  `tls` explicitly: conn 0.3.0 reads a missing port as plain 1883.
+- MQTT reconnects back off when connects keep failing before the broker
+  answers: 5 s, doubling to 60 s (±20%). After a session ends normally the
+  first retry is still 5 s.
+- **Automatic post-quantum fallback.** When an MQTT connect fails in the TLS
+  phase, conn tries one TLS handshake with and one without post-quantum key
+  exchange. Only "classical works, post-quantum doesn't" counts (a firewall
+  dropping the larger ClientHello); certificate errors, a down network or a
+  slow broker don't. After 3 such failures in a row conn uses classical key
+  exchange, reports `tls_pq: false` in the shadow, and tries post-quantum
+  again on a reconnect after an hour. The claim alternates classical
+  attempts after 3 network errors. An on-path attacker can force this
+  downgrade (and record classical sessions); authentication is unaffected.
+  `tls_post_quantum = false` turns post-quantum off entirely.
+- The shadow carries `tls_pq`: whether MQTT offers post-quantum key
+  exchange (false after the classical fallback). It is not the negotiated
+  group: against a broker without ML-KEM it stays true.
+
+### Fixed
+
+- The TUF root version in the shadow is re-read every time a shadow is sent,
+  after a failed update as well as a successful one (a failed update can
+  still walk the root forward), and a root change conn didn't drive is
+  reported within 30 s. Before, it could stay stale until the next
+  reconnect.
+- Messages queued while MQTT is down (e.g. `tunnel_close` from the expiry
+  watchdog, local handler events) are kept until a connection is up.
+  Before, a reconnect attempt that failed could take one and lose it.
+- A shadow queued while MQTT was down is rebuilt when it's published, so
+  it can't overwrite newer state. If avocadoctl doesn't answer, a shadow
+  carries the last root version and runtime conn read successfully, never
+  an older value.
+
+### Added
+
+- Tunnels take an optional WireGuard pre-shared key: a `preshared_key`
+  (base64, 32 bytes) in `tunnel_established` is passed to rat's `open` as
+  `peer.preshared_key`. A malformed key closes the tunnel instead of
+  opening it. `tunnel_configure` now carries `tunnel_psk: true` so Connect
+  knows the device accepts one.
+
 ## [0.3.0] - 2026-11-16
 
 ### Added

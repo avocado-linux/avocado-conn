@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 mod agent;
 mod claim;
@@ -9,6 +9,7 @@ mod config;
 mod device_id;
 mod local_handler;
 mod mqtt;
+mod tls;
 
 use config::AgentConfig;
 
@@ -31,21 +32,6 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Defense-in-depth: Cargo.toml pins the dep graph so `ring` is the
-    // only crypto provider in the tree, and rustls 0.23 auto-picks when
-    // there's a single provider. Installing it explicitly here belts the
-    // suspenders — if a future transitive change accidentally re-adds a
-    // second provider on this same rustls 0.23 crate before CI catches it,
-    // the explicit install ensures `ring` stays the default.
-    //
-    // Caveat: this only configures *this* crate's rustls 0.23 instance.
-    // A future side-by-side rustls 0.24 from a transitive bump would have
-    // its own provider config independent of this call. That scenario is
-    // covered by the duplicate-rustls CI guard, not this install.
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .expect("install rustls ring crypto provider");
-
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -62,6 +48,11 @@ async fn main() -> Result<()> {
 
     let config = AgentConfig::load(&config_path)?;
     config.validate_claim_config()?;
+
+    tls::install_default(config.tls_post_quantum);
+    if !config.tls_post_quantum {
+        info!("tls_post_quantum = false: TLS offers classical key exchange only");
+    }
 
     match cli.command {
         Commands::Run => run_daemon(config).await?,
@@ -126,6 +117,25 @@ async fn run_daemon(config: AgentConfig) -> Result<()> {
 
     config.remove_claim_token_file_if_claimed();
 
+    // Never plain TCP unless the device opts in: it would carry the device
+    // JWT and tunnel keys in the clear. Upgrade to TLS on the same host
+    // (1883 becomes 8883) instead of idling, so a device with old plain-TCP
+    // settings stays reachable over the air; if that host has no TLS, conn
+    // keeps retrying with backoff.
+    let mqtt_cfg = if !mqtt_cfg.wants_tls() && !config.allow_plaintext_mqtt {
+        let upgraded = mqtt_cfg.upgraded_to_tls();
+        warn!(
+            host = %mqtt_cfg.host,
+            port = mqtt_cfg.port,
+            tls_port = upgraded.port,
+            "MQTT broker settings ask for plain TCP; using TLS instead \
+             (set allow_plaintext_mqtt = true for a plain-TCP broker)"
+        );
+        upgraded
+    } else {
+        mqtt_cfg
+    };
+
     // Phase 2: Run the MQTT agent with resolved credentials.
     info!(host = %mqtt_cfg.host, port = mqtt_cfg.port, "starting avocado-conn");
     agent::run(
@@ -138,6 +148,7 @@ async fn run_daemon(config: AgentConfig) -> Result<()> {
         config.runtime,
         config.avocadoctl_socket,
         config.local_handler.map(|h| h.socket),
+        config.tls_post_quantum,
     )
     .await
 }
@@ -163,33 +174,18 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
-    /// Regression guard for the rustls 0.23 dual-provider panic (PR #12).
-    /// Mirrors mqtt.rs's TLS config construction.
-    ///
-    /// Catches:
-    /// - Dep-graph regressions where `rustls::crypto::ring` becomes
-    ///   unresolvable (compile error: `ring` feature dropped from rustls).
-    /// - Dep-graph regressions where `ClientConfig::builder()` panics
-    ///   because a second provider sneaks back into the tree.
-    /// - rustls API drift that breaks the build path mqtt.rs depends on.
-    ///
-    /// Does NOT catch: someone removing the `install_default()` call from
-    /// `main()` — `cargo test` runs in its own process, separate from main,
-    /// so this test does its own install. With the current dep graph
-    /// (single provider), removing the install would still work because
-    /// rustls auto-picks when only one provider is registered; the install
-    /// is defense-in-depth.
+    /// Regression guard for the rustls 0.23 dual-provider panic (PR #12):
+    /// with the process provider installed, the builder path mqtt.rs and
+    /// reqwest rely on works and offers X25519MLKEM768 first.
     #[test]
-    fn rustls_provider_can_build_client_config() {
-        // Install ring for this test process. Returns Err if another test
-        // in the same process installed first — ignore; we just need *some*
-        // default registered before the builder runs.
-        let _ = rustls::crypto::ring::default_provider().install_default();
-
-        let mut root_store = rustls::RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let _ = rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
+    fn installed_provider_builds_a_post_quantum_client_config() {
+        crate::tls::install_default(true);
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(crate::tls::webpki_roots())
             .with_no_client_auth();
+        assert_eq!(
+            config.crypto_provider().kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
     }
 }

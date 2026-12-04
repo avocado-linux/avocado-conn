@@ -66,6 +66,24 @@ pub struct AgentConfig {
     /// Optional local handler process (see `local_handler`). Unset: off.
     #[serde(default)]
     pub local_handler: Option<LocalHandlerConfig>,
+    /// Allow MQTT over plain TCP when the claim response or `[mqtt]` asks for
+    /// it (`tls = false`, or no `tls` and a port other than 8883). Default
+    /// false: conn then connects with TLS to the same host instead (1883
+    /// becomes 8883, other ports are kept), because a plaintext channel carries the device JWT and tunnel
+    /// keys in the clear. Set it on the device for a plain-TCP broker, e.g.
+    /// local development.
+    #[serde(default)]
+    pub allow_plaintext_mqtt: bool,
+    /// Offer the hybrid post-quantum key exchange X25519MLKEM768 on TLS
+    /// connections (default true). Set false only if a network device on the
+    /// path drops the larger ClientHello it needs (~1.4 KB, two TCP
+    /// segments); TLS then offers X25519, P-256 and P-384 only.
+    #[serde(default = "default_true")]
+    pub tls_post_quantum: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// `[local_handler]`: Unix socket of a local process that receives server
@@ -110,9 +128,28 @@ pub struct MqttConfig {
     pub password: String,
     pub client_id: String,
     /// Explicit TLS toggle from the claim API. When `None`, auto-detect by port
-    /// (8883 → TLS, else plain TCP).
+    /// (8883 → TLS, else plain TCP). Without the device-side
+    /// `allow_plaintext_mqtt`, plain TCP becomes TLS on 8883 instead.
     #[serde(default)]
     pub tls: Option<bool>,
+}
+
+impl MqttConfig {
+    /// Whether the broker settings ask for MQTT over TLS.
+    pub fn wants_tls(&self) -> bool {
+        self.tls.unwrap_or(self.port == 8883)
+    }
+
+    /// The same broker over TLS, for settings that ask for plain TCP on a
+    /// device that hasn't opted in to it: 1883 (the plain MQTT port) becomes
+    /// 8883, and any other port is kept.
+    pub fn upgraded_to_tls(&self) -> Self {
+        Self {
+            port: if self.port == 1883 { 8883 } else { self.port },
+            tls: Some(true),
+            ..self.clone()
+        }
+    }
 }
 
 fn default_mqtt_host() -> String {
@@ -120,7 +157,7 @@ fn default_mqtt_host() -> String {
 }
 
 fn default_mqtt_port() -> u16 {
-    1883
+    8883
 }
 
 fn default_metadata_dir() -> String {
@@ -217,6 +254,8 @@ impl Default for AgentConfig {
             mqtt_port: default_mqtt_port(),
             metadata_dir: default_metadata_dir(),
             local_handler: None,
+            allow_plaintext_mqtt: false,
+            tls_post_quantum: true,
         }
     }
 }
@@ -313,7 +352,8 @@ impl AgentConfig {
              Add the credentials returned by the device claim API:\n\
              [mqtt]\n\
              host = \"<broker-host>\"\n\
-             port = 1883\n\
+             port = 8883\n\
+             tls = true\n\
              username = \"<device-uuid>\"\n\
              password = \"<raw-mqtt-password>\"\n\
              client_id = \"device-<device-uuid>\""
@@ -510,6 +550,81 @@ mod tests {
         write_conf("claim_token = \"inline\"");
         assert!(AgentConfig::load(&conf).is_err());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn plaintext_mqtt_needs_an_explicit_opt_in() {
+        let cfg: AgentConfig = toml::from_str("").unwrap();
+        assert!(!cfg.allow_plaintext_mqtt);
+        let cfg: AgentConfig = toml::from_str("allow_plaintext_mqtt = true").unwrap();
+        assert!(cfg.allow_plaintext_mqtt);
+    }
+
+    #[test]
+    fn post_quantum_tls_is_on_unless_turned_off() {
+        assert!(AgentConfig::default().tls_post_quantum);
+        assert!(toml::from_str::<AgentConfig>("").unwrap().tls_post_quantum);
+        let cfg: AgentConfig = toml::from_str("tls_post_quantum = false").unwrap();
+        assert!(!cfg.tls_post_quantum);
+    }
+
+    #[test]
+    fn mqtt_wants_tls_from_the_flag_or_port_8883() {
+        let mqtt = |port, tls| MqttConfig {
+            host: "h".into(),
+            port,
+            username: "u".into(),
+            password: "p".into(),
+            client_id: "c".into(),
+            tls,
+        };
+        assert!(mqtt(8883, None).wants_tls());
+        assert!(!mqtt(1883, None).wants_tls());
+        assert!(mqtt(1883, Some(true)).wants_tls());
+        assert!(!mqtt(8883, Some(false)).wants_tls());
+    }
+
+    #[test]
+    fn plain_tcp_settings_upgrade_to_tls_on_the_same_host() {
+        let plain = MqttConfig {
+            host: "broker.example".into(),
+            port: 1883,
+            username: "u".into(),
+            password: "p".into(),
+            client_id: "c".into(),
+            tls: Some(false),
+        };
+        let up = plain.upgraded_to_tls();
+        assert_eq!(
+            (up.host.as_str(), up.port, up.tls),
+            ("broker.example", 8883, Some(true))
+        );
+        assert!(up.wants_tls());
+        assert_eq!(up.username, "u");
+        // Another port stays, with TLS.
+        let custom = MqttConfig {
+            port: 443,
+            tls: None,
+            ..plain.clone()
+        };
+        assert_eq!(custom.upgraded_to_tls().port, 443);
+        let tls_port = MqttConfig {
+            port: 8883,
+            tls: Some(false),
+            ..plain
+        };
+        assert_eq!(tls_port.upgraded_to_tls().port, 8883);
+    }
+
+    #[test]
+    fn an_mqtt_section_without_a_port_means_tls_on_8883() {
+        let cfg: AgentConfig = toml::from_str(
+            "[mqtt]\nhost = \"h\"\nusername = \"u\"\npassword = \"p\"\nclient_id = \"c\"",
+        )
+        .unwrap();
+        let mqtt = cfg.mqtt.unwrap();
+        assert_eq!(mqtt.port, 8883);
+        assert!(mqtt.wants_tls());
     }
 
     #[test]
