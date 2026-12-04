@@ -46,8 +46,9 @@ and the project uses [Semantic Versioning](https://semver.org/).
   still walk the root forward), and a root change conn didn't drive is
   reported within 30 s. Before, it could stay stale until the next
   reconnect.
-- Shadows queued while MQTT was down are dropped on reconnect instead of
-  being published after, and over, the fresh one.
+- A shadow queued while MQTT was down is refreshed when it's published,
+  so it can't overwrite newer state; a value the fresh read misses (e.g.
+  the root version while avocadoctl is down) keeps its queued value.
 
 ### Added
 

@@ -118,16 +118,20 @@ fn tunnel_ack_and_configure(tunnel_id: &str, prep: &TunnelPrep, cfg: &TunnelConf
     vec![ack, configure]
 }
 
-/// Outbox messages minus any `shadow`: on (re)connect a fresh shadow
-/// supersedes them.
-fn without_shadows(msgs: Vec<String>) -> Vec<String> {
-    msgs.into_iter()
-        .filter(|m| {
-            serde_json::from_str::<serde_json::Value>(m)
-                .map(|v| v["type"] != "shadow")
-                .unwrap_or(true)
-        })
-        .collect()
+fn is_shadow(msg: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(msg).is_ok_and(|v| v["type"] == "shadow")
+}
+
+/// A queued shadow updated with a fresh one: fresh values win, and a field
+/// the fresh reads couldn't fill (e.g. `root_version` while avocadoctl is
+/// down) keeps its queued value, so nothing the watchdog already counts as
+/// reported is lost.
+fn refreshed_shadow(queued: &str, fresh: serde_json::Value) -> String {
+    let mut out: serde_json::Value = serde_json::from_str(queued).unwrap_or_default();
+    if let (Some(out), serde_json::Value::Object(fresh)) = (out.as_object_mut(), fresh) {
+        out.extend(fresh);
+    }
+    out.to_string()
 }
 
 /// Whether a failed MQTT connect is worth a post-quantum handshake probe
@@ -278,15 +282,6 @@ pub async fn connect_and_run(
                             .publish(&presence_topic, QoS::AtMostOnce, false, [0x01u8])
                             .await?;
                         // Send device shadow: capabilities + config + runtime + tuf reported on every connect.
-                        // Shadows queued while disconnected are older than the
-                        // one built now; publishing them after it would
-                        // overwrite current state (e.g. tls_pq). Drop them and
-                        // keep everything else in order.
-                        let mut queued = Vec::new();
-                        while let Ok(msg) = outbox.try_recv() {
-                            queued.push(msg);
-                        }
-                        let queued = without_shadows(queued);
                         let (shadow, _) = current_shadow(
                             avocadoctl_socket,
                             rat_available.load(Ordering::Relaxed),
@@ -297,9 +292,6 @@ pub async fn connect_and_run(
                         client
                             .publish(&event_topic, QoS::AtLeastOnce, false, shadow.to_string())
                             .await?;
-                        for msg in queued {
-                            client.publish(&event_topic, QoS::AtLeastOnce, false, msg).await?;
-                        }
                         info!(topic = %cmd_topic, "MQTT subscribed");
                     }
                     Some(Ok(Event::Incoming(Packet::Publish(publish)))) => {
@@ -361,6 +353,20 @@ pub async fn connect_and_run(
                 }
             }
             Some(queued) = outbox.recv() => {
+                // A shadow queued earlier (e.g. during an outage) is refreshed
+                // now, so it can't overwrite newer state such as tls_pq.
+                let queued = if is_shadow(&queued) {
+                    let (fresh, _) = current_shadow(
+                        avocadoctl_socket,
+                        rat_available.load(Ordering::Relaxed),
+                        keepalive_secs,
+                        &runtime,
+                    )
+                    .await;
+                    refreshed_shadow(&queued, fresh)
+                } else {
+                    queued
+                };
                 if let Err(e) = client
                     .publish(&event_topic, QoS::AtLeastOnce, false, queued)
                     .await
@@ -1558,17 +1564,22 @@ mod tests {
     }
 
     #[test]
-    fn a_reconnect_drops_stale_queued_shadows_and_keeps_the_rest_in_order() {
-        let msgs = vec![
-            r#"{"type":"shadow","tls_pq":true}"#.to_string(),
-            r#"{"type":"tunnel_close","tunnel_id":"t1"}"#.to_string(),
-            r#"{"type":"shadow","tls_pq":false}"#.to_string(),
-            r#"{"type":"update_result","success":true}"#.to_string(),
-        ];
-        let kept = without_shadows(msgs);
-        assert_eq!(kept.len(), 2);
-        assert!(kept[0].contains("tunnel_close"));
-        assert!(kept[1].contains("update_result"));
+    fn a_queued_shadow_is_refreshed_but_keeps_what_the_fresh_read_missed() {
+        assert!(is_shadow(r#"{"type":"shadow"}"#));
+        assert!(!is_shadow(r#"{"type":"tunnel_close","tunnel_id":"t1"}"#));
+        assert!(!is_shadow("not json"));
+
+        let queued = r#"{"type":"shadow","tls_pq":true,"tunnels":false,"root_version":2}"#;
+        // Fresh: classical now, rat up, but avocadoctl didn't answer.
+        let fresh = serde_json::json!({"type":"shadow","tls_pq":false,"tunnels":true});
+        let out: serde_json::Value =
+            serde_json::from_str(&refreshed_shadow(queued, fresh)).unwrap();
+        assert_eq!(out["tls_pq"], false, "fresh wins");
+        assert_eq!(out["tunnels"], true);
+        assert_eq!(
+            out["root_version"], 2,
+            "queued root version still delivered"
+        );
     }
 
     #[test]
