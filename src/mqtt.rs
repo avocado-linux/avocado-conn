@@ -342,7 +342,11 @@ pub async fn connect_and_run(
                     }
                 }
             }
-            Some(event) = handler_events.recv() => {
+            // The outbox and handler events are read only after ConnAck.
+            // Before that, a publish goes into this attempt's rumqttc queue,
+            // which is dropped if the attempt fails, so a message queued
+            // during an outage (e.g. a tunnel_close) would be lost.
+            Some(event) = handler_events.recv(), if *connacked => {
                 if let Err(e) = client
                     .publish(&event_topic, QoS::AtLeastOnce, false, event)
                     .await
@@ -352,7 +356,7 @@ pub async fn connect_and_run(
                     bail!("handler event publish failed: {e}");
                 }
             }
-            Some(queued) = outbox.recv() => {
+            Some(queued) = outbox.recv(), if *connacked => {
                 // A shadow queued earlier (e.g. during an outage) is refreshed
                 // now, so it can't overwrite newer state such as tls_pq.
                 let queued = if is_shadow(&queued) {
@@ -1561,6 +1565,57 @@ mod tests {
         assert_eq!(rv, None);
         assert!(shadow.get("root_version").is_none());
         assert_eq!(shadow["runtime_name"], "from-config");
+    }
+
+    /// An outage: the broker accepts TCP but never answers CONNECT. A message
+    /// queued meanwhile must still be queued after the attempt fails.
+    #[tokio::test(start_paused = true)]
+    async fn messages_queued_during_a_failed_connect_are_kept() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((c, _)) = listener.accept().await {
+                held.push(c);
+            }
+        });
+        let cfg = MqttConfig {
+            host: "127.0.0.1".into(),
+            port,
+            username: "d".into(),
+            password: "p".into(),
+            client_id: "c".into(),
+            tls: Some(false),
+        };
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_ev_tx, mut ev_rx) = tokio::sync::mpsc::channel(4);
+        let (_sd_tx, mut sd_rx) = tokio::sync::watch::channel(false);
+        let close = tunnel_close_msg("t1");
+        out_tx.send(close.clone()).unwrap();
+        let mut connacked = false;
+        let result = connect_and_run(
+            &cfg,
+            30,
+            TunnelConfig::default(),
+            Arc::new(Mutex::new(HashMap::new())),
+            &mut out_rx,
+            &mut ev_rx,
+            &out_tx,
+            &mut sd_rx,
+            Arc::new(AtomicBool::new(false)),
+            "",
+            None,
+            None,
+            None,
+            "unix:/nonexistent/ctl.sock",
+            None,
+            true,
+            &mut connacked,
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(!connacked);
+        assert_eq!(out_rx.try_recv().ok(), Some(close), "tunnel_close survives");
     }
 
     #[test]
