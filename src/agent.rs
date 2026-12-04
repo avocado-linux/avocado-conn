@@ -19,6 +19,13 @@ fn root_changed(last: Option<u64>, now: Option<u64>) -> bool {
     now.is_some() && now != last
 }
 
+/// The root version Connect now knows: the one in the shadow just sent. If
+/// that shadow's own re-read failed it carries none, so keep the old value
+/// and the next poll sees the change again and retries.
+fn next_reported_root(last: Option<u64>, sent: Option<u64>) -> Option<u64> {
+    sent.or(last)
+}
+
 fn next_rat_probe_delay(fast_left: &mut u32) -> Duration {
     if *fast_left > 0 {
         *fast_left -= 1;
@@ -126,13 +133,11 @@ pub async fn run(
                 if root_moved {
                     info!(was = ?last_root, now = ?now_root, "TUF root version changed");
                 }
-                if now_root.is_some() {
-                    last_root = now_root;
-                }
                 if now_available != was_available || root_moved {
-                    let (shadow, _) =
+                    let (shadow, sent_root) =
                         mqtt::current_shadow(&avocadoctl, now_available, keepalive, &rt_cfg).await;
                     let _ = tx.send(shadow.to_string());
+                    last_root = next_reported_root(last_root, sent_root);
                 }
             }
         });
@@ -243,5 +248,19 @@ mod tests {
         assert!(!root_changed(Some(2), Some(2)));
         assert!(!root_changed(Some(2), None));
         assert!(!root_changed(None, None));
+    }
+
+    #[test]
+    fn a_root_change_is_retried_until_a_shadow_carries_it() {
+        // Poll sees 2, but the shadow's re-read failed: Connect wasn't told.
+        let last = next_reported_root(Some(1), None);
+        assert_eq!(last, Some(1));
+        assert!(
+            root_changed(last, Some(2)),
+            "the next poll must report it again"
+        );
+        // This time the shadow carries 2: done.
+        let last = next_reported_root(last, Some(2));
+        assert!(!root_changed(last, Some(2)));
     }
 }

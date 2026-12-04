@@ -760,6 +760,29 @@ pub async fn current_shadow(
 /// Returns `Some(version)` if root.json exists, `None` if unavailable.
 /// Best-effort — failures are logged but don't prevent startup.
 pub async fn varlink_get_root_version(socket_addr: &str) -> Option<u64> {
+    with_varlink_deadline("root version", read_root_version(socket_addr)).await
+}
+
+/// How long one avocadoctl metadata call may take. These calls run on the
+/// MQTT event loop (ConnAck) and in the shadow watchdog, so a hung
+/// avocadoctl must not stall either: past the deadline the value counts as
+/// unavailable and callers use their existing fallback.
+const VARLINK_METADATA_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn with_varlink_deadline<T>(
+    what: &str,
+    call: impl std::future::Future<Output = Option<T>>,
+) -> Option<T> {
+    match tokio::time::timeout(VARLINK_METADATA_TIMEOUT, call).await {
+        Ok(v) => v,
+        Err(_) => {
+            warn!("varlink {what}: avocadoctl did not answer within {VARLINK_METADATA_TIMEOUT:?}");
+            None
+        }
+    }
+}
+
+async fn read_root_version(socket_addr: &str) -> Option<u64> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let path = socket_addr.strip_prefix("unix:").unwrap_or(socket_addr);
@@ -804,6 +827,10 @@ pub async fn varlink_get_root_version(socket_addr: &str) -> Option<u64> {
 /// or `None` if unavailable. Best-effort — failures are logged but don't
 /// prevent startup.
 pub async fn varlink_get_active_runtime(socket_addr: &str) -> Option<RuntimeConfig> {
+    with_varlink_deadline("active runtime", read_active_runtime(socket_addr)).await
+}
+
+async fn read_active_runtime(socket_addr: &str) -> Option<RuntimeConfig> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let path = socket_addr.strip_prefix("unix:").unwrap_or(socket_addr);
@@ -1443,6 +1470,32 @@ mod tests {
         let (shadow, rv) = current_shadow(&socket, true, 30, &None).await;
         assert_eq!(rv, Some(2));
         assert_eq!(shadow["root_version"], 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_avocadoctl_counts_as_unavailable() {
+        let dir = std::env::temp_dir().join(format!("conn-ctl-hung-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("avocadoctl.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        // Accept and hold every connection without answering.
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((c, _)) = listener.accept().await {
+                held.push(c);
+            }
+        });
+        let cfg_rt = Some(RuntimeConfig {
+            id: None,
+            name: Some("from-config".into()),
+            version: None,
+        });
+        let socket = format!("unix:{}", sock.display());
+        let (shadow, rv) = current_shadow(&socket, true, 30, &cfg_rt).await;
+        assert_eq!(rv, None);
+        assert!(shadow.get("root_version").is_none());
+        assert_eq!(shadow["runtime_name"], "from-config");
     }
 
     #[tokio::test]
