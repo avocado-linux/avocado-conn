@@ -35,7 +35,9 @@ and the project uses [Semantic Versioning](https://semver.org/).
   attempts after 3 network errors. An on-path attacker can force this
   downgrade (and record classical sessions); authentication is unaffected.
   `tls_post_quantum = false` turns post-quantum off entirely.
-- The shadow carries `tls_pq`: whether MQTT uses post-quantum key exchange.
+- The shadow carries `tls_pq`: whether MQTT offers post-quantum key
+  exchange (false after the classical fallback). It is not the negotiated
+  group: against a broker without ML-KEM it stays true.
 
 ### Fixed
 
@@ -44,6 +46,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
   still walk the root forward), and a root change conn didn't drive is
   reported within 30 s. Before, it could stay stale until the next
   reconnect.
+- Shadows queued while MQTT was down are dropped on reconnect instead of
+  being published after, and over, the fresh one.
 
 ### Added
 

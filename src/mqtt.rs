@@ -118,6 +118,18 @@ fn tunnel_ack_and_configure(tunnel_id: &str, prep: &TunnelPrep, cfg: &TunnelConf
     vec![ack, configure]
 }
 
+/// Outbox messages minus any `shadow`: on (re)connect a fresh shadow
+/// supersedes them.
+fn without_shadows(msgs: Vec<String>) -> Vec<String> {
+    msgs.into_iter()
+        .filter(|m| {
+            serde_json::from_str::<serde_json::Value>(m)
+                .map(|v| v["type"] != "shadow")
+                .unwrap_or(true)
+        })
+        .collect()
+}
+
 /// Whether a failed MQTT connect is worth a post-quantum handshake probe
 /// ([`crate::tls::pq_handshake_blocked`]): a TLS-phase error (rumqttc reports
 /// every handshake failure, certificate errors included, as `Tls(Io)`) or a
@@ -266,6 +278,15 @@ pub async fn connect_and_run(
                             .publish(&presence_topic, QoS::AtMostOnce, false, [0x01u8])
                             .await?;
                         // Send device shadow: capabilities + config + runtime + tuf reported on every connect.
+                        // Shadows queued while disconnected are older than the
+                        // one built now; publishing them after it would
+                        // overwrite current state (e.g. tls_pq). Drop them and
+                        // keep everything else in order.
+                        let mut queued = Vec::new();
+                        while let Ok(msg) = outbox.try_recv() {
+                            queued.push(msg);
+                        }
+                        let queued = without_shadows(queued);
                         let (shadow, _) = current_shadow(
                             avocadoctl_socket,
                             rat_available.load(Ordering::Relaxed),
@@ -276,6 +297,9 @@ pub async fn connect_and_run(
                         client
                             .publish(&event_topic, QoS::AtLeastOnce, false, shadow.to_string())
                             .await?;
+                        for msg in queued {
+                            client.publish(&event_topic, QoS::AtLeastOnce, false, msg).await?;
+                        }
                         info!(topic = %cmd_topic, "MQTT subscribed");
                     }
                     Some(Ok(Event::Incoming(Packet::Publish(publish)))) => {
@@ -753,8 +777,10 @@ pub async fn current_shadow(
         "type": "shadow",
         "tunnels": tunnels,
         "keepalive_secs": keepalive_secs,
-        // Whether MQTT uses post-quantum key exchange right now (false when
-        // conn fell back to classical, or MQTT isn't TLS).
+        // Whether MQTT *offers* post-quantum key exchange right now: false
+        // after the classical fallback, with tls_post_quantum = false, or
+        // without TLS. Not the negotiated group (rumqttc doesn't expose it):
+        // a broker without ML-KEM negotiates X25519 while this stays true.
         "tls_pq": crate::tls::pq_active(),
     });
     let root_version = varlink_get_root_version(avocadoctl_socket).await;
@@ -1529,6 +1555,20 @@ mod tests {
         assert_eq!(rv, None);
         assert!(shadow.get("root_version").is_none());
         assert_eq!(shadow["runtime_name"], "from-config");
+    }
+
+    #[test]
+    fn a_reconnect_drops_stale_queued_shadows_and_keeps_the_rest_in_order() {
+        let msgs = vec![
+            r#"{"type":"shadow","tls_pq":true}"#.to_string(),
+            r#"{"type":"tunnel_close","tunnel_id":"t1"}"#.to_string(),
+            r#"{"type":"shadow","tls_pq":false}"#.to_string(),
+            r#"{"type":"update_result","success":true}"#.to_string(),
+        ];
+        let kept = without_shadows(msgs);
+        assert_eq!(kept.len(), 2);
+        assert!(kept[0].contains("tunnel_close"));
+        assert!(kept[1].contains("update_result"));
     }
 
     #[test]

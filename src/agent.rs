@@ -216,6 +216,9 @@ pub async fn run(
                         };
                         if blocked {
                             pq.handshake_failed(std::time::Instant::now());
+                        } else {
+                            // Not confirmed: the streak must be consecutive.
+                            pq.connected();
                         }
                     }
                 }

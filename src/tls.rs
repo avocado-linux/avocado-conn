@@ -30,8 +30,9 @@ pub const FALLBACK_AFTER: u32 = 3;
 /// How long to stay classical before trying post-quantum again.
 pub const RETRY_PQ_AFTER: Duration = Duration::from_secs(3600);
 
-/// Whether the current MQTT connection uses post-quantum key exchange.
-/// Reported in every shadow as `tls_pq`.
+/// Whether the current MQTT connection offers post-quantum key exchange
+/// (not whether the broker negotiated it). Reported in every shadow as
+/// `tls_pq`.
 static PQ_ACTIVE: AtomicBool = AtomicBool::new(true);
 
 pub fn pq_active() -> bool {
@@ -194,7 +195,8 @@ impl PqFallback {
         true
     }
 
-    /// A connection got through the handshake: failures start over.
+    /// A connection got through the handshake, or a probe didn't confirm a
+    /// block: failures start over.
     pub fn connected(&mut self) {
         self.failures = 0;
     }
