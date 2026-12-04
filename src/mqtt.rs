@@ -765,8 +765,14 @@ async fn handle_server_message(
 type LastMetadata = (Option<u64>, Option<RuntimeConfig>);
 static LAST_METADATA: Mutex<Option<HashMap<String, LastMetadata>>> = Mutex::new(None);
 
-/// Record the reads that succeeded, and return each read or, if it failed,
-/// the last successful one. A shadow therefore always carries the newest
+/// avocadoctl metadata reads run one at a time (each is bounded by
+/// `VARLINK_METADATA_TIMEOUT`), so they complete in the order they were
+/// issued and the last value cached is always the newest one read. Every
+/// successful read, wherever it's made, updates the cache.
+static VARLINK_METADATA_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Record the reads that succeeded (`None` records nothing) and return the
+/// newest cached values. A shadow therefore always carries the newest
 /// metadata conn has seen, so no shadow (queued or fresh) can report an
 /// older value than one already reported because avocadoctl was briefly down.
 fn remember_metadata(
@@ -810,11 +816,13 @@ pub async fn current_shadow(
         // a broker without ML-KEM negotiates X25519 while this stays true.
         "tls_pq": crate::tls::pq_active(),
     });
-    let (root_version, runtime) = remember_metadata(
-        avocadoctl_socket,
-        varlink_get_root_version(avocadoctl_socket).await,
-        varlink_get_active_runtime(avocadoctl_socket).await,
-    );
+    // Each helper caches its own successful read; a failed one falls back
+    // to the newest value cached by any earlier read.
+    // Only read the cache here: re-caching this call's own values could
+    // put back an older one a concurrent read has already replaced.
+    varlink_get_root_version(avocadoctl_socket).await;
+    varlink_get_active_runtime(avocadoctl_socket).await;
+    let (root_version, runtime) = remember_metadata(avocadoctl_socket, None, None);
     if let Some(v) = root_version {
         shadow["root_version"] = serde_json::json!(v);
     }
@@ -831,7 +839,10 @@ pub async fn current_shadow(
 /// Returns `Some(version)` if root.json exists, `None` if unavailable.
 /// Best-effort — failures are logged but don't prevent startup.
 pub async fn varlink_get_root_version(socket_addr: &str) -> Option<u64> {
-    with_varlink_deadline("root version", read_root_version(socket_addr)).await
+    let _serial = VARLINK_METADATA_LOCK.lock().await;
+    let v = with_varlink_deadline("root version", read_root_version(socket_addr)).await;
+    remember_metadata(socket_addr, v, None);
+    v
 }
 
 /// How long one avocadoctl metadata call may take. These calls run on the
@@ -898,7 +909,10 @@ async fn read_root_version(socket_addr: &str) -> Option<u64> {
 /// or `None` if unavailable. Best-effort — failures are logged but don't
 /// prevent startup.
 pub async fn varlink_get_active_runtime(socket_addr: &str) -> Option<RuntimeConfig> {
-    with_varlink_deadline("active runtime", read_active_runtime(socket_addr)).await
+    let _serial = VARLINK_METADATA_LOCK.lock().await;
+    let rt = with_varlink_deadline("active runtime", read_active_runtime(socket_addr)).await;
+    remember_metadata(socket_addr, None, rt.clone());
+    rt
 }
 
 async fn read_active_runtime(socket_addr: &str) -> Option<RuntimeConfig> {
@@ -1643,6 +1657,19 @@ mod tests {
         assert!(is_shadow(r#"{"type":"shadow"}"#));
         assert!(!is_shadow(r#"{"type":"tunnel_close","tunnel_id":"t1"}"#));
         assert!(!is_shadow("not json"));
+    }
+
+    #[tokio::test]
+    async fn any_successful_read_updates_what_a_later_shadow_reports() {
+        let root = Arc::new(std::sync::atomic::AtomicU64::new(7));
+        let socket = fake_avocadoctl("shadow-anyread", root);
+        // A read outside current_shadow, like the one before each connect.
+        assert_eq!(varlink_get_root_version(&socket).await, Some(7));
+        assert!(varlink_get_active_runtime(&socket).await.is_some());
+        std::fs::remove_file(socket.trim_start_matches("unix:")).unwrap();
+        let (shadow, rv) = current_shadow(&socket, true, 30, &None).await;
+        assert_eq!(rv, Some(7));
+        assert_eq!(shadow["runtime_name"], "dev");
     }
 
     #[tokio::test]
