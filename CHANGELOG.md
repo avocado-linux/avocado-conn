@@ -8,6 +8,22 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Reboot-pending reporting. When avocadoctl applies an update and reports
+  `rebootRequired: true` (it is waiting for a reboot, e.g. under
+  `reboot = "manual"`), `update_result` carries `success: true` and
+  `"reboot_required": true`, and the "runtime update applied successfully"
+  log line records `reboot_required`. While a runtime waits for a reboot,
+  the device shadow (on connect, after an update, and the periodic one)
+  carries `pending_reboot: {runtime_id, runtime_name, runtime_version}`.
+  The `runtime_*` fields keep naming the running runtime. Both keys are
+  absent when nothing is pending.
+- A refusal with the avocadoctl error `RebootPending` is reported with
+  `success: false` and an error beginning `RebootPending: <runtime id>`.
+- An avocadoctl that does not send `rebootRequired` behaves as before: no
+  `reboot_required` in `update_result` and no `pending_reboot` in the shadow.
+
 ## [0.3.0] - 2026-11-16
 
 ### Added
