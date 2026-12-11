@@ -503,11 +503,14 @@ async fn handle_server_message(
                         (socket.clone(), tuf.clone(), jwt.clone(), artifacts.clone());
                     let (tx, runtime_clone, rat) = (tx.clone(), runtime_clone.clone(), rat.clone());
                     async move {
-                    let event = match varlink_add_from_url(&socket, &tuf, &jwt, Some(&artifacts))
-                        .await
-                    {
-                        Ok(()) => {
-                            info!("runtime update applied successfully");
+                    let result = varlink_add_from_url(&socket, &tuf, &jwt, Some(&artifacts)).await;
+                    let event = update_result_event(&result);
+                    match &result {
+                        Ok(reply) => {
+                            info!(
+                                reboot_required = reply.reboot_required,
+                                "runtime update applied successfully"
+                            );
                             // Re-read root version and active runtime after update, send updated shadow
                             let new_rv = varlink_get_root_version(&socket).await;
                             let new_rt = varlink_get_active_runtime(&socket).await;
@@ -531,13 +534,11 @@ async fn handle_server_message(
                                 shadow["runtime_version"] = serde_json::json!(rt.version);
                             }
                             let _ = tx.send(shadow.to_string());
-                            serde_json::json!({"type": "update_result", "success": true})
                         }
                         Err(e) => {
                             warn!("runtime update failed: {e}");
-                            serde_json::json!({"type": "update_result", "success": false, "error": e.to_string()})
                         }
-                    };
+                    }
                     let _ = tx.send(event.to_string());
                     }
                 }));
@@ -830,7 +831,7 @@ async fn varlink_add_from_url(
     url: &str,
     auth_token: &str,
     artifacts_url: Option<&str>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<AddReply> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let path = socket_addr.strip_prefix("unix:").unwrap_or(socket_addr);
@@ -859,14 +860,52 @@ async fn varlink_add_from_url(
     let resp: serde_json::Value = serde_json::from_slice(&buf[..end])
         .map_err(|e| anyhow::anyhow!("invalid varlink response: {e}"))?;
 
+    parse_add_reply(&resp)
+}
+
+/// What avocadoctl said about a successful AddFromUrl.
+#[derive(Debug, PartialEq, Eq)]
+struct AddReply {
+    /// The runtime was staged and a reboot is deferred to the operator.
+    reboot_required: bool,
+}
+
+/// Read an AddFromUrl varlink reply. A missing or non-boolean `rebootRequired`
+/// (an older avocadoctl) means false. A `RebootPending` error keeps its name at
+/// the start of the text so Connect can recognise it.
+fn parse_add_reply(resp: &serde_json::Value) -> anyhow::Result<AddReply> {
     if let Some(err) = resp.get("error") {
+        let name = err.as_str().unwrap_or("error");
+        if name.ends_with("RebootPending") {
+            let runtime = resp["parameters"]["runtime"].as_str().unwrap_or("");
+            anyhow::bail!("RebootPending: {runtime}");
+        }
         let reason = resp["parameters"]["reason"]
             .as_str()
             .unwrap_or("unknown error");
-        anyhow::bail!("{}: {}", err.as_str().unwrap_or("error"), reason);
+        anyhow::bail!("{}: {}", name, reason);
     }
+    let reboot_required = resp["parameters"]["rebootRequired"]
+        .as_bool()
+        .unwrap_or(false);
+    Ok(AddReply { reboot_required })
+}
 
-    Ok(())
+/// The `update_result` event for an AddFromUrl outcome. `reboot_required` is
+/// present only when true, so Connect sees no new field from an older device.
+fn update_result_event(result: &anyhow::Result<AddReply>) -> serde_json::Value {
+    match result {
+        Ok(reply) => {
+            let mut event = serde_json::json!({"type": "update_result", "success": true});
+            if reply.reboot_required {
+                event["reboot_required"] = serde_json::json!(true);
+            }
+            event
+        }
+        Err(e) => {
+            serde_json::json!({"type": "update_result", "success": false, "error": e.to_string()})
+        }
+    }
 }
 
 /// Call rat over Unix socket, return the response JSON.
@@ -1290,6 +1329,107 @@ mod tests {
         assert!(
             msg.get("tunnel_prn").is_none(),
             "server does not read tunnel_prn; it must not be the lookup key"
+        );
+    }
+
+    #[test]
+    fn add_reply_reads_reboot_required_true() {
+        let resp = serde_json::json!({"parameters": {"rebootRequired": true}});
+        assert_eq!(
+            parse_add_reply(&resp).unwrap(),
+            AddReply {
+                reboot_required: true
+            }
+        );
+    }
+
+    #[test]
+    fn add_reply_without_the_field_means_no_reboot() {
+        let resp = serde_json::json!({"parameters": {}});
+        assert!(!parse_add_reply(&resp).unwrap().reboot_required);
+        let bare = serde_json::json!({});
+        assert!(!parse_add_reply(&bare).unwrap().reboot_required);
+    }
+
+    #[test]
+    fn add_reply_non_boolean_field_means_no_reboot() {
+        for v in [
+            serde_json::json!("true"),
+            serde_json::json!(1),
+            serde_json::json!(null),
+        ] {
+            let resp = serde_json::json!({"parameters": {"rebootRequired": v}});
+            assert!(!parse_add_reply(&resp).unwrap().reboot_required);
+        }
+    }
+
+    #[test]
+    fn add_reply_reboot_pending_error_starts_with_the_name_and_carries_the_runtime() {
+        let resp = serde_json::json!({
+            "error": "org.avocado.Runtimes.RebootPending",
+            "parameters": {"runtime": "rt-123"}
+        });
+        let err = parse_add_reply(&resp).unwrap_err();
+        assert_eq!(err.to_string(), "RebootPending: rt-123");
+    }
+
+    #[test]
+    fn add_reply_reboot_pending_error_without_runtime_has_empty_id() {
+        let resp = serde_json::json!({"error": "org.avocado.Runtimes.RebootPending"});
+        let err = parse_add_reply(&resp).unwrap_err();
+        assert_eq!(err.to_string(), "RebootPending: ");
+    }
+
+    #[test]
+    fn add_reply_unrelated_error_keeps_its_text() {
+        let resp = serde_json::json!({
+            "error": "org.avocado.Runtimes.RuntimeNotFound",
+            "parameters": {"reason": "no such runtime"}
+        });
+        let err = parse_add_reply(&resp).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "org.avocado.Runtimes.RuntimeNotFound: no such runtime"
+        );
+        let no_reason = serde_json::json!({"error": "org.avocado.Runtimes.Boom"});
+        assert_eq!(
+            parse_add_reply(&no_reason).unwrap_err().to_string(),
+            "org.avocado.Runtimes.Boom: unknown error"
+        );
+    }
+
+    #[test]
+    fn add_reply_event_for_an_applied_update_has_no_reboot_field() {
+        let ev = update_result_event(&Ok(AddReply {
+            reboot_required: false,
+        }));
+        assert_eq!(
+            ev,
+            serde_json::json!({"type": "update_result", "success": true})
+        );
+    }
+
+    #[test]
+    fn add_reply_event_for_a_deferred_reboot_is_a_success_with_the_flag() {
+        let ev = update_result_event(&Ok(AddReply {
+            reboot_required: true,
+        }));
+        assert_eq!(
+            ev,
+            serde_json::json!({"type": "update_result", "success": true, "reboot_required": true})
+        );
+    }
+
+    #[test]
+    fn add_reply_event_for_reboot_pending_is_a_failure_starting_with_the_name() {
+        let resp = serde_json::json!({
+            "error": "org.avocado.Runtimes.RebootPending",
+            "parameters": {"runtime": "rt-9"}
+        });
+        let ev = update_result_event(&parse_add_reply(&resp));
+        assert_eq!(
+            ev,
+            serde_json::json!({"type": "update_result", "success": false, "error": "RebootPending: rt-9"})
         );
     }
 }
