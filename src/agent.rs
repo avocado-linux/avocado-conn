@@ -118,7 +118,10 @@ pub async fn run(
                         now_available,
                         keepalive,
                         root_version,
-                        state.as_ref().map(|st| &st.active).or(rt_cfg.as_ref()),
+                        state
+                            .as_ref()
+                            .and_then(|st| st.active.as_ref())
+                            .or(rt_cfg.as_ref()),
                         state.as_ref().and_then(|st| st.pending.as_ref()),
                     );
                     let _ = tx.send(shadow.to_string());
