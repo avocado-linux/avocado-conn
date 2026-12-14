@@ -45,6 +45,10 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 rand = "0.8"
 base64 = "0.22"
 
+[dev-dependencies]
+# Paused clock for the outcome-check interval tests.
+tokio = { version = "1", features = ["test-util"] }
+
 [profile.release]
 strip = true
 lto = true

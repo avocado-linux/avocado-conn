@@ -9,6 +9,7 @@ use tokio::net::UnixStream;
 use tracing::{error, info, warn};
 
 use crate::config::{MqttConfig, RuntimeConfig, TunnelConfig};
+use crate::outcome::{self, Record, Status, Trial};
 
 const DEVICE_PORT_LO: u16 = 49_152;
 const DEVICE_PORT_HI: u16 = 65_535;
@@ -136,6 +137,7 @@ pub async fn connect_and_run(
     artifacts_url: Option<&str>,
     runtime: Option<RuntimeConfig>,
     avocadoctl_socket: &str,
+    avocadoctl_bin: &str,
     local_handler: Option<&tokio::sync::mpsc::Sender<String>>,
 ) -> Result<()> {
     // Read root version from avocadoctl (best-effort, don't fail if unavailable)
@@ -243,6 +245,10 @@ pub async fn connect_and_run(
                         client
                             .publish(&presence_topic, QoS::AtMostOnce, false, [0x01u8])
                             .await?;
+                        // Every connection starts from a fresh watch, so the
+                        // current record is published once per connection.
+                        let mut watch = OutcomeWatch::default();
+                        let seen = check_outcome(&mut watch, avocadoctl_bin).await;
                         // Send device shadow: capabilities + config + runtime + tuf reported on every connect.
                         let shadow = build_shadow(
                             rat_available.load(Ordering::Relaxed),
@@ -250,10 +256,16 @@ pub async fn connect_and_run(
                             root_version,
                             runtime.as_ref(),
                             pending_runtime.as_ref(),
+                            seen.trial.as_ref(),
                         );
                         client
                             .publish(&event_topic, QoS::AtLeastOnce, false, shadow.to_string())
                             .await?;
+                        if let Some(event) = seen.event {
+                            client
+                                .publish(&event_topic, QoS::AtLeastOnce, false, event.to_string())
+                                .await?;
+                        }
                         info!(topic = %cmd_topic, "MQTT subscribed");
                     }
                     Some(Ok(Event::Incoming(Packet::Publish(publish)))) => {
@@ -276,6 +288,7 @@ pub async fn connect_and_run(
                             artifacts_url,
                             &runtime,
                             avocadoctl_socket,
+                            avocadoctl_bin,
                             outbox_tx,
                             keepalive_secs,
                             local_handler,
@@ -457,6 +470,7 @@ async fn handle_server_message(
     artifacts_url: Option<&str>,
     _runtime: &Option<RuntimeConfig>,
     avocadoctl_socket: &str,
+    avocadoctl_bin: &str,
     outbox_tx: &tokio::sync::mpsc::UnboundedSender<String>,
     keepalive_secs: u64,
     local_handler: Option<&tokio::sync::mpsc::Sender<String>>,
@@ -490,13 +504,19 @@ async fn handle_server_message(
                 let artifacts = artifacts.to_string();
                 let jwt = jwt.to_string();
                 let socket = avocadoctl_socket.to_string();
+                let bin = avocadoctl_bin.to_string();
                 let tx = outbox_tx.clone();
                 let runtime_clone = _runtime.clone();
                 let keepalive = keepalive_secs;
                 let rat = rat_available.clone();
                 tokio::spawn(UPDATES.drain(slot, move || {
-                    let (socket, tuf, jwt, artifacts) =
-                        (socket.clone(), tuf.clone(), jwt.clone(), artifacts.clone());
+                    let (socket, bin, tuf, jwt, artifacts) = (
+                        socket.clone(),
+                        bin.clone(),
+                        tuf.clone(),
+                        jwt.clone(),
+                        artifacts.clone(),
+                    );
                     let (tx, runtime_clone, rat) = (tx.clone(), runtime_clone.clone(), rat.clone());
                     async move {
                     let result = varlink_add_from_url(&socket, &tuf, &jwt, Some(&artifacts)).await;
@@ -516,6 +536,7 @@ async fn handle_server_message(
                             if let Some(rt) = new_state.as_ref().and_then(|st| st.active.as_ref()) {
                                 info!(runtime_name = ?rt.name, runtime_version = ?rt.version, "re-read active runtime after update");
                             }
+                            let trial = read_trial(&bin).await;
                             let shadow = build_shadow(
                                 rat.load(Ordering::Relaxed),
                                 keepalive,
@@ -525,6 +546,7 @@ async fn handle_server_message(
                                     .and_then(|st| st.active.as_ref())
                                     .or(runtime_clone.as_ref()),
                                 new_state.as_ref().and_then(|st| st.pending.as_ref()),
+                                trial.as_ref(),
                             );
                             let _ = tx.send(shadow.to_string());
                         }
@@ -837,13 +859,15 @@ pub async fn varlink_get_runtime_state(socket_addr: &str) -> Option<RuntimeState
 }
 
 /// Build the device shadow. `runtime_*` always name the active runtime;
-/// `pending_reboot` is added only while another runtime waits for a reboot.
+/// `pending_reboot` is added only while another runtime waits for a reboot,
+/// and `trial` only while avocadoctl reports a runtime in its health trial.
 pub fn build_shadow(
     tunnels: bool,
     keepalive_secs: u64,
     root_version: Option<u64>,
     active: Option<&RuntimeConfig>,
     pending: Option<&RuntimeConfig>,
+    trial: Option<&Trial>,
 ) -> serde_json::Value {
     let mut shadow = serde_json::json!({
         "type": "shadow",
@@ -865,7 +889,112 @@ pub fn build_shadow(
             "runtime_version": rt.version,
         });
     }
+    if let Some(t) = trial {
+        shadow["trial"] = serde_json::json!({
+            "runtime_id": t.runtime_id,
+            "update_id": t.update_id,
+        });
+    }
     shadow
+}
+
+/// How long one `update status` run may take before it counts as failed.
+const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Run `<bin> --output json update status` and parse its output.
+async fn read_status(bin: &str) -> Result<Status> {
+    let run = tokio::process::Command::new(bin)
+        .args(["--output", "json", "update", "status"])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(STATUS_TIMEOUT, run)
+        .await
+        .map_err(|_| anyhow::anyhow!("{bin} update status timed out"))?
+        .map_err(|e| anyhow::anyhow!("cannot run {bin}: {e}"))?;
+    if !output.status.success() {
+        bail!(
+            "{bin} update status exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    outcome::parse_status(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// What one look at avocadoctl's update status found.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Observation {
+    /// The `update_outcome` event to publish, when one is due.
+    pub event: Option<serde_json::Value>,
+    /// The runtime in its health trial, for the shadow.
+    pub trial: Option<Trial>,
+    /// The check failed and the previous one had not: the caller logs it.
+    pub newly_failed: bool,
+}
+
+/// Remembers the last published record and whether a failure was logged, so
+/// a repeat publishes nothing and a persistent failure logs once.
+#[derive(Debug, Default)]
+pub struct OutcomeWatch {
+    published: Option<Record>,
+    failing: bool,
+}
+
+impl OutcomeWatch {
+    /// The last check failed, so its `trial` of `None` means unknown.
+    pub fn failing(&self) -> bool {
+        self.failing
+    }
+
+    pub fn observe(&mut self, result: Result<Status>) -> Observation {
+        match result {
+            Err(_) => {
+                let newly_failed = !self.failing;
+                self.failing = true;
+                Observation {
+                    event: None,
+                    trial: None,
+                    newly_failed,
+                }
+            }
+            Ok(status) => {
+                self.failing = false;
+                let event = status
+                    .record
+                    .as_ref()
+                    .filter(|_| outcome::changed(&self.published, &status.record))
+                    .map(Record::event);
+                if event.is_some() {
+                    self.published = status.record;
+                }
+                Observation {
+                    event,
+                    trial: status.trial,
+                    newly_failed: false,
+                }
+            }
+        }
+    }
+}
+
+/// Read avocadoctl's update status and report what is new since the last
+/// call on `watch`. A failure is logged the first time and never returned as
+/// an error, so it cannot end the connection. The caller publishes `event`.
+pub async fn check_outcome(watch: &mut OutcomeWatch, bin: &str) -> Observation {
+    let result = read_status(bin).await;
+    let failure = result.as_ref().err().map(|e| e.to_string());
+    let seen = watch.observe(result);
+    if let (true, Some(e)) = (seen.newly_failed, failure) {
+        warn!("cannot read the update outcome: {e}");
+    }
+    seen
+}
+
+/// The runtime in its health trial per avocadoctl, `None` when there is none
+/// or the status cannot be read.
+pub async fn read_trial(bin: &str) -> Option<Trial> {
+    read_status(bin).await.ok().and_then(|s| s.trial)
 }
 
 /// Call avocadoctl's varlink AddFromUrl over the Unix socket.
@@ -918,14 +1047,18 @@ struct AddReply {
 }
 
 /// Read an AddFromUrl varlink reply. A missing or non-boolean `rebootRequired`
-/// (an older avocadoctl) means false. A `RebootPending` error keeps its name at
-/// the start of the text so Connect can recognise it.
+/// (an older avocadoctl) means false. A `RebootPending` or `RuntimeRejected`
+/// error keeps its name at the start of the text so Connect can recognise it.
 fn parse_add_reply(resp: &serde_json::Value) -> anyhow::Result<AddReply> {
     if let Some(err) = resp.get("error") {
         let name = err.as_str().unwrap_or("error");
         if name.ends_with("RebootPending") {
             let runtime = resp["parameters"]["runtime"].as_str().unwrap_or("");
             anyhow::bail!("RebootPending: {runtime}");
+        }
+        if name.ends_with("RuntimeRejected") {
+            let runtime = resp["parameters"]["runtime"].as_str().unwrap_or("");
+            anyhow::bail!("RuntimeRejected: {runtime}");
         }
         let reason = resp["parameters"]["reason"]
             .as_str()
@@ -1125,6 +1258,7 @@ mod tests {
             None,
             &None,
             "/nonexistent.sock",
+            "/nonexistent-avocadoctl",
             &out_tx,
             30,
             lh,
@@ -1191,6 +1325,7 @@ mod tests {
             None,
             &None,
             "/nonexistent.sock",
+            "/nonexistent-avocadoctl",
             &out_tx,
             30,
             None,
@@ -1228,6 +1363,7 @@ mod tests {
             None,
             &None,
             "/nonexistent.sock",
+            "/nonexistent-avocadoctl",
             &out_tx,
             30,
             None,
@@ -1508,7 +1644,7 @@ mod tests {
     #[test]
     fn shadow_names_the_pending_runtime_next_to_the_active_one() {
         let (a, p) = (rt("old", "app", "1.0.0"), rt("new", "app", "2.0.0"));
-        let s = build_shadow(true, 30, Some(3), Some(&a), Some(&p));
+        let s = build_shadow(true, 30, Some(3), Some(&a), Some(&p), None);
         assert_eq!(
             s["pending_reboot"],
             serde_json::json!({
@@ -1520,15 +1656,15 @@ mod tests {
     #[test]
     fn shadow_has_no_pending_reboot_key_when_nothing_is_pending() {
         let a = rt("old", "app", "1.0.0");
-        let s = build_shadow(true, 30, None, Some(&a), None);
+        let s = build_shadow(true, 30, None, Some(&a), None, None);
         assert!(s.as_object().unwrap().get("pending_reboot").is_none());
     }
 
     #[test]
     fn shadow_active_fields_are_identical_with_and_without_a_pending_runtime() {
         let (a, p) = (rt("old", "app", "1.0.0"), rt("new", "app", "2.0.0"));
-        let with = build_shadow(true, 30, Some(3), Some(&a), Some(&p));
-        let without = build_shadow(true, 30, Some(3), Some(&a), None);
+        let with = build_shadow(true, 30, Some(3), Some(&a), Some(&p), None);
+        let without = build_shadow(true, 30, Some(3), Some(&a), None, None);
         for k in ["runtime_id", "runtime_name", "runtime_version"] {
             assert_eq!(with[k], without[k]);
         }
@@ -1574,6 +1710,7 @@ mod tests {
             None,
             st.as_ref().and_then(|s| s.active.as_ref()).or(Some(&cfg)),
             st.as_ref().and_then(|s| s.pending.as_ref()),
+            None,
         );
         assert_eq!(
             s["pending_reboot"],
@@ -1590,5 +1727,196 @@ mod tests {
         let st = parse_runtime_listing(&listing(None)).unwrap();
         assert_eq!(st.active.unwrap().id.as_deref(), Some("old"));
         assert!(st.pending.is_none());
+    }
+
+    fn trial(runtime: &str, update: &str) -> crate::outcome::Trial {
+        crate::outcome::Trial {
+            runtime_id: runtime.into(),
+            update_id: update.into(),
+        }
+    }
+
+    fn status_json(update_id: &str, outcome: &str) -> String {
+        format!(
+            r#"{{"outcome":"{outcome}","update_id":"{update_id}","runtime_id":"R2","recorded_at_unix":7}}"#
+        )
+    }
+
+    /// Held from writing a stub until it has run: a process forked by another
+    /// test in that window inherits the open file and exec fails with ETXTBSY.
+    static STUB_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// An executable stand-in for avocadoctl that prints `body` when called
+    /// with exactly `--output json update status` and fails otherwise.
+    fn stub_avocadoctl(tag: &str, body: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("outcome-publish-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("avocadoctl");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\n[ \"$*\" = \"--output json update status\" ] || exit 3\ncat <<'EOF'\n{body}\nEOF\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (dir, bin)
+    }
+
+    #[test]
+    fn outcome_publish_shadow_carries_trial_while_one_runs() {
+        let a = rt("R2", "app", "2.0.0");
+        let t = trial("R2", "u-3");
+        let s = build_shadow(true, 30, None, Some(&a), None, Some(&t));
+        assert_eq!(
+            s["trial"],
+            serde_json::json!({"runtime_id": "R2", "update_id": "u-3"})
+        );
+    }
+
+    #[test]
+    fn outcome_publish_shadow_has_no_trial_key_without_a_trial() {
+        let a = rt("R2", "app", "2.0.0");
+        let s = build_shadow(true, 30, None, Some(&a), None, None);
+        assert!(!s.as_object().unwrap().contains_key("trial"));
+    }
+
+    #[test]
+    fn outcome_publish_trial_leaves_the_runtime_fields_on_the_active_runtime() {
+        let a = rt("R1", "app", "1.0.0");
+        let t = trial("R2", "u-3");
+        let with = build_shadow(true, 30, Some(3), Some(&a), None, Some(&t));
+        let without = build_shadow(true, 30, Some(3), Some(&a), None, None);
+        for k in ["runtime_id", "runtime_name", "runtime_version"] {
+            assert_eq!(with[k], without[k]);
+        }
+        assert_eq!(with["runtime_id"], "R1");
+        assert_eq!(with["trial"]["runtime_id"], "R2");
+    }
+
+    #[test]
+    fn outcome_publish_rejected_error_becomes_a_failed_update_result() {
+        let resp = serde_json::json!({
+            "error": "org.avocado.Runtimes.RuntimeRejected",
+            "parameters": {"runtime": "R2"}
+        });
+        let ev = update_result_event(&parse_add_reply(&resp));
+        assert_eq!(ev["type"], "update_result");
+        assert_eq!(ev["success"], false);
+        assert_eq!(ev["error"], "RuntimeRejected: R2");
+    }
+
+    #[test]
+    fn outcome_publish_rejected_error_without_a_runtime_still_starts_with_the_name() {
+        let resp = serde_json::json!({"error": "RuntimeRejected"});
+        let err = parse_add_reply(&resp).unwrap_err().to_string();
+        assert!(err.starts_with("RuntimeRejected"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn outcome_publish_a_record_is_published_with_its_trial() {
+        let _guard = STUB_LOCK.lock().await;
+        let body = r#"{"outcome":"verified","update_id":"u-1","runtime_id":"R1","recorded_at_unix":7,"trial":{"runtime_id":"R2","update_id":"u-3"}}"#;
+        let (dir, bin) = stub_avocadoctl("record", body);
+        let mut watch = OutcomeWatch::default();
+        let seen = check_outcome(&mut watch, bin.to_str().unwrap()).await;
+        assert_eq!(
+            seen.event,
+            Some(serde_json::json!({
+                "type": "update_outcome",
+                "update_id": "u-1",
+                "outcome": "verified",
+                "runtime_id": "R1",
+                "recorded_at": 7,
+            }))
+        );
+        assert_eq!(seen.trial, Some(trial("R2", "u-3")));
+        assert!(!seen.newly_failed);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn outcome_publish_no_record_publishes_nothing() {
+        let _guard = STUB_LOCK.lock().await;
+        let (dir, bin) = stub_avocadoctl("none", r#"{"outcome":null}"#);
+        let mut watch = OutcomeWatch::default();
+        let seen = check_outcome(&mut watch, bin.to_str().unwrap()).await;
+        assert_eq!(seen.event, None);
+        assert_eq!(seen.trial, None);
+        assert!(!seen.newly_failed);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn outcome_publish_a_record_without_runtime_id_publishes_nothing() {
+        let _guard = STUB_LOCK.lock().await;
+        let (dir, bin) = stub_avocadoctl(
+            "old",
+            r#"{"outcome":"rolled_back","update_id":"u-1","recorded_at_unix":7}"#,
+        );
+        let mut watch = OutcomeWatch::default();
+        let seen = check_outcome(&mut watch, bin.to_str().unwrap()).await;
+        assert_eq!(seen.event, None);
+        assert!(!seen.newly_failed);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn outcome_publish_a_missing_avocadoctl_is_reported_once() {
+        let _guard = STUB_LOCK.lock().await;
+        let mut watch = OutcomeWatch::default();
+        let bin = "/nonexistent/outcome-publish/avocadoctl";
+        let first = check_outcome(&mut watch, bin).await;
+        let second = check_outcome(&mut watch, bin).await;
+        assert!(first.newly_failed);
+        assert!(!second.newly_failed);
+        assert_eq!(first.event, None);
+        assert_eq!(second.event, None);
+    }
+
+    #[test]
+    fn outcome_publish_a_failure_is_reported_again_after_a_success() {
+        let mut watch = OutcomeWatch::default();
+        assert!(watch.observe(Err(anyhow::anyhow!("boom"))).newly_failed);
+        assert!(!watch.observe(Err(anyhow::anyhow!("boom"))).newly_failed);
+        let ok = crate::outcome::parse_status(r#"{"outcome":null}"#).unwrap();
+        assert!(!watch.observe(Ok(ok)).newly_failed);
+        assert!(watch.observe(Err(anyhow::anyhow!("boom"))).newly_failed);
+    }
+
+    #[test]
+    fn outcome_publish_only_on_change() {
+        let parse = |id: &str, outcome: &str| {
+            Ok(crate::outcome::parse_status(&status_json(id, outcome)).unwrap())
+        };
+        let mut watch = OutcomeWatch::default();
+        assert!(watch.observe(parse("u-1", "rolled_back")).event.is_some());
+        assert!(watch.observe(parse("u-1", "rolled_back")).event.is_none());
+        assert!(watch.observe(parse("u-1", "verified")).event.is_some());
+        assert!(watch.observe(parse("u-2", "verified")).event.is_some());
+        assert!(watch.observe(parse("u-2", "verified")).event.is_none());
+    }
+
+    #[test]
+    fn outcome_publish_a_failed_check_does_not_forget_what_was_published() {
+        let ok = || Ok(crate::outcome::parse_status(&status_json("u-1", "verified")).unwrap());
+        let mut watch = OutcomeWatch::default();
+        assert!(watch.observe(ok()).event.is_some());
+        assert!(watch.observe(Err(anyhow::anyhow!("boom"))).event.is_none());
+        assert!(watch.observe(ok()).event.is_none());
+    }
+
+    #[tokio::test]
+    async fn outcome_publish_runs_avocadoctl_with_json_output_and_update_status() {
+        let _guard = STUB_LOCK.lock().await;
+        let (dir, bin) = stub_avocadoctl("args", &status_json("u-1", "verified"));
+        let mut watch = OutcomeWatch::default();
+        let seen = check_outcome(&mut watch, bin.to_str().unwrap()).await;
+        assert!(seen.event.is_some());
+        assert!(!seen.newly_failed);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

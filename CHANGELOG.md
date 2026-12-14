@@ -29,6 +29,23 @@ and the project uses [Semantic Versioning](https://semver.org/).
   `success: false` and an error beginning `RebootPending: <runtime id>`.
 - An avocadoctl that does not send `rebootRequired` behaves as before: no
   `reboot_required` in `update_result` and no `pending_reboot` in the shadow.
+- Update outcome reporting. conn reads `avocadoctl --output json update
+  status` and publishes an `update_outcome` event
+  (`{type, update_id, outcome, runtime_id, recorded_at}`) after the shadow on
+  every connection, and again within 15 seconds of a change while connected.
+  A record that has not changed is not published twice. While a runtime is in
+  its health trial the shadow carries `trial: {runtime_id, update_id}`, and
+  the `runtime_*` fields keep naming the active runtime; a shadow is sent when
+  a trial starts or ends. A failed or timed-out status read is logged once and
+  changes nothing.
+- The `avocadoctl_bin` setting names the avocadoctl command that is run for
+  the update status. It defaults to `avocadoctl`.
+- A refusal with the avocadoctl error `RuntimeRejected` is reported as an
+  `update_result` with `success: false` and an error beginning
+  `RuntimeRejected: <runtime id>`.
+- An older avocadoctl that has no `update status` command, or reports no
+  outcome record, behaves as before: no `update_outcome` event and no `trial`
+  in the shadow.
 
 ## [0.3.0] - 2026-11-16
 
