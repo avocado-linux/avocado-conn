@@ -942,6 +942,11 @@ pub struct OutcomeWatch {
 }
 
 impl OutcomeWatch {
+    /// The last check failed, so its `trial` of `None` means unknown.
+    pub fn failing(&self) -> bool {
+        self.failing
+    }
+
     pub fn observe(&mut self, result: Result<Status>) -> Observation {
         match result {
             Err(_) => {
