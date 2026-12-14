@@ -1047,8 +1047,8 @@ struct AddReply {
 }
 
 /// Read an AddFromUrl varlink reply. A missing or non-boolean `rebootRequired`
-/// (an older avocadoctl) means false. A `RebootPending` error keeps its name at
-/// the start of the text so Connect can recognise it, and so does `RuntimeRejected`.
+/// (an older avocadoctl) means false. A `RebootPending` or `RuntimeRejected`
+/// error keeps its name at the start of the text so Connect can recognise it.
 fn parse_add_reply(resp: &serde_json::Value) -> anyhow::Result<AddReply> {
     if let Some(err) = resp.get("error") {
         let name = err.as_str().unwrap_or("error");
