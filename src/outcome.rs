@@ -2,9 +2,6 @@
 //! `avocadoctl --output json update status`, and builds the `update_outcome`
 //! event Connect receives.
 
-// Not wired into the agent yet: nothing outside the tests calls these.
-#![allow(dead_code)]
-
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};

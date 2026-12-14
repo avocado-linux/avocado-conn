@@ -138,6 +138,7 @@ async fn run_daemon(config: AgentConfig) -> Result<()> {
         artifacts_url,
         config.runtime,
         config.avocadoctl_socket,
+        config.avocadoctl_bin,
         config.local_handler.map(|h| h.socket),
     )
     .await

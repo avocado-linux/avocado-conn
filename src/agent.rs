@@ -36,6 +36,7 @@ pub async fn run(
     artifacts_url: Option<String>,
     runtime: Option<RuntimeConfig>,
     avocadoctl_socket: String,
+    avocadoctl_bin: String,
     local_handler_socket: Option<String>,
 ) -> Result<()> {
     let initial = probe_rat(&tunnel_config.rat_socket_path).await;
@@ -94,6 +95,7 @@ pub async fn run(
         let tx = outbox_tx.clone();
         let keepalive = intervals.keepalive_secs;
         let avocadoctl = avocadoctl_socket.clone();
+        let bin = avocadoctl_bin.clone();
         let rt_cfg = runtime.clone();
         let mut fast_left = if initial { 0 } else { FAST_RAT_PROBES };
         tokio::spawn(async move {
@@ -114,6 +116,7 @@ pub async fn run(
                     // Publish updated shadow so the server knows immediately.
                     let root_version = mqtt::varlink_get_root_version(&avocadoctl).await;
                     let state = mqtt::varlink_get_runtime_state(&avocadoctl).await;
+                    let trial = mqtt::read_trial(&bin).await;
                     let shadow = mqtt::build_shadow(
                         now_available,
                         keepalive,
@@ -123,6 +126,7 @@ pub async fn run(
                             .and_then(|st| st.active.as_ref())
                             .or(rt_cfg.as_ref()),
                         state.as_ref().and_then(|st| st.pending.as_ref()),
+                        trial.as_ref(),
                     );
                     let _ = tx.send(shadow.to_string());
                 }
@@ -153,6 +157,7 @@ pub async fn run(
                     artifacts_url.as_deref(),
                     runtime.clone(),
                     &avocadoctl_socket,
+                    &avocadoctl_bin,
                     local_handler.as_ref(),
                 )
                 .await
