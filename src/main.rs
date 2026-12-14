@@ -9,6 +9,7 @@ mod config;
 mod device_id;
 mod local_handler;
 mod mqtt;
+mod outcome;
 
 use config::AgentConfig;
 
