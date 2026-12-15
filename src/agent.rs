@@ -112,23 +112,18 @@ pub async fn run(
                     );
                     rat.store(now_available, Ordering::Relaxed);
                     // Publish updated shadow so the server knows immediately.
-                    let mut shadow = serde_json::json!({
-                        "type": "shadow",
-                        "tunnels": now_available,
-                        "keepalive_secs": keepalive,
-                    });
-                    if let Some(v) = mqtt::varlink_get_root_version(&avocadoctl).await {
-                        shadow["root_version"] = serde_json::json!(v);
-                    }
-                    if let Some(rt) = mqtt::varlink_get_active_runtime(&avocadoctl).await {
-                        shadow["runtime_id"] = serde_json::json!(rt.id);
-                        shadow["runtime_name"] = serde_json::json!(rt.name);
-                        shadow["runtime_version"] = serde_json::json!(rt.version);
-                    } else if let Some(ref rt) = rt_cfg {
-                        shadow["runtime_id"] = serde_json::json!(rt.id);
-                        shadow["runtime_name"] = serde_json::json!(rt.name);
-                        shadow["runtime_version"] = serde_json::json!(rt.version);
-                    }
+                    let root_version = mqtt::varlink_get_root_version(&avocadoctl).await;
+                    let state = mqtt::varlink_get_runtime_state(&avocadoctl).await;
+                    let shadow = mqtt::build_shadow(
+                        now_available,
+                        keepalive,
+                        root_version,
+                        state
+                            .as_ref()
+                            .and_then(|st| st.active.as_ref())
+                            .or(rt_cfg.as_ref()),
+                        state.as_ref().and_then(|st| st.pending.as_ref()),
+                    );
                     let _ = tx.send(shadow.to_string());
                 }
             }

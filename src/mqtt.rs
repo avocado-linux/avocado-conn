@@ -144,16 +144,18 @@ pub async fn connect_and_run(
         info!(root_version = v, "read root.json version from avocadoctl");
     }
     // Query active runtime from avocadoctl (overrides config if available)
-    let runtime = match varlink_get_active_runtime(avocadoctl_socket).await {
-        Some(rt) => {
-            info!(runtime_name = ?rt.name, runtime_version = ?rt.version, "read active runtime from avocadoctl");
-            Some(rt)
+    let (runtime, pending_runtime) = match varlink_get_runtime_state(avocadoctl_socket).await {
+        Some(RuntimeState { active, pending }) => {
+            if let Some(rt) = &active {
+                info!(runtime_name = ?rt.name, runtime_version = ?rt.version, "read active runtime from avocadoctl");
+            }
+            (active.or(runtime), pending)
         }
         None => {
             if runtime.is_some() {
                 info!("using runtime from config");
             }
-            runtime
+            (runtime, None)
         }
     };
     let device_id = &cfg.username;
@@ -242,19 +244,13 @@ pub async fn connect_and_run(
                             .publish(&presence_topic, QoS::AtMostOnce, false, [0x01u8])
                             .await?;
                         // Send device shadow: capabilities + config + runtime + tuf reported on every connect.
-                        let mut shadow = serde_json::json!({
-                            "type": "shadow",
-                            "tunnels": rat_available.load(Ordering::Relaxed),
-                            "keepalive_secs": keepalive_secs,
-                        });
-                        if let Some(rt) = &runtime {
-                            shadow["runtime_id"] = serde_json::json!(rt.id);
-                            shadow["runtime_name"] = serde_json::json!(rt.name);
-                            shadow["runtime_version"] = serde_json::json!(rt.version);
-                        }
-                        if let Some(v) = root_version {
-                            shadow["root_version"] = serde_json::json!(v);
-                        }
+                        let shadow = build_shadow(
+                            rat_available.load(Ordering::Relaxed),
+                            keepalive_secs,
+                            root_version,
+                            runtime.as_ref(),
+                            pending_runtime.as_ref(),
+                        );
                         client
                             .publish(&event_topic, QoS::AtLeastOnce, false, shadow.to_string())
                             .await?;
@@ -503,41 +499,39 @@ async fn handle_server_message(
                         (socket.clone(), tuf.clone(), jwt.clone(), artifacts.clone());
                     let (tx, runtime_clone, rat) = (tx.clone(), runtime_clone.clone(), rat.clone());
                     async move {
-                    let event = match varlink_add_from_url(&socket, &tuf, &jwt, Some(&artifacts))
-                        .await
-                    {
-                        Ok(()) => {
-                            info!("runtime update applied successfully");
+                    let result = varlink_add_from_url(&socket, &tuf, &jwt, Some(&artifacts)).await;
+                    let event = update_result_event(&result);
+                    match &result {
+                        Ok(reply) => {
+                            info!(
+                                reboot_required = reply.reboot_required,
+                                "runtime update applied successfully"
+                            );
                             // Re-read root version and active runtime after update, send updated shadow
                             let new_rv = varlink_get_root_version(&socket).await;
-                            let new_rt = varlink_get_active_runtime(&socket).await;
-                            let mut shadow = serde_json::json!({
-                                "type": "shadow",
-                                "tunnels": rat.load(Ordering::Relaxed),
-                                "keepalive_secs": keepalive,
-                            });
+                            let new_state = varlink_get_runtime_state(&socket).await;
                             if let Some(v) = new_rv {
                                 info!(root_version = v, "re-read root version after update");
-                                shadow["root_version"] = serde_json::json!(v);
                             }
-                            if let Some(ref rt) = new_rt {
+                            if let Some(rt) = new_state.as_ref().and_then(|st| st.active.as_ref()) {
                                 info!(runtime_name = ?rt.name, runtime_version = ?rt.version, "re-read active runtime after update");
-                                shadow["runtime_id"] = serde_json::json!(rt.id);
-                                shadow["runtime_name"] = serde_json::json!(rt.name);
-                                shadow["runtime_version"] = serde_json::json!(rt.version);
-                            } else if let Some(rt) = &runtime_clone {
-                                shadow["runtime_id"] = serde_json::json!(rt.id);
-                                shadow["runtime_name"] = serde_json::json!(rt.name);
-                                shadow["runtime_version"] = serde_json::json!(rt.version);
                             }
+                            let shadow = build_shadow(
+                                rat.load(Ordering::Relaxed),
+                                keepalive,
+                                new_rv,
+                                new_state
+                                    .as_ref()
+                                    .and_then(|st| st.active.as_ref())
+                                    .or(runtime_clone.as_ref()),
+                                new_state.as_ref().and_then(|st| st.pending.as_ref()),
+                            );
                             let _ = tx.send(shadow.to_string());
-                            serde_json::json!({"type": "update_result", "success": true})
                         }
                         Err(e) => {
                             warn!("runtime update failed: {e}");
-                            serde_json::json!({"type": "update_result", "success": false, "error": e.to_string()})
                         }
-                    };
+                    }
                     let _ = tx.send(event.to_string());
                     }
                 }));
@@ -761,12 +755,54 @@ pub async fn varlink_get_root_version(socket_addr: &str) -> Option<u64> {
         .and_then(|v| v.as_u64())
 }
 
-/// Query the active runtime via avocadoctl's varlink List method.
+/// The runtimes avocadoctl reports: the running one (none on a device that has
+/// not booted a runtime yet) and, when a reboot is waiting, the one it will
+/// boot into.
+pub struct RuntimeState {
+    pub active: Option<RuntimeConfig>,
+    pub pending: Option<RuntimeConfig>,
+}
+
+fn runtime_from_entry(entry: &serde_json::Value) -> RuntimeConfig {
+    let id = entry.get("id").and_then(|v| v.as_str()).map(String::from);
+    let runtime_info = entry.get("runtime");
+    let name = runtime_info
+        .and_then(|r| r.get("name"))
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let version = runtime_info
+        .and_then(|r| r.get("version"))
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    RuntimeConfig { id, name, version }
+}
+
+/// Read the active and the pending-reboot runtime from a `Runtimes.List`
+/// response. `None` when the response has no runtime list.
+fn parse_runtime_listing(resp: &serde_json::Value) -> Option<RuntimeState> {
+    let runtimes = resp
+        .get("parameters")
+        .and_then(|p| p.get("runtimes"))
+        .and_then(|r| r.as_array())?;
+
+    let flagged = |key: &str| {
+        runtimes
+            .iter()
+            .find(|rt| rt.get(key).and_then(|a| a.as_bool()).unwrap_or(false))
+            .map(runtime_from_entry)
+    };
+
+    Some(RuntimeState {
+        active: flagged("active"),
+        pending: flagged("pendingReboot"),
+    })
+}
+
+/// Query the active and pending runtimes via avocadoctl's varlink List method.
 ///
-/// Returns `Some(RuntimeConfig)` with the active runtime's id/name/version,
-/// or `None` if unavailable. Best-effort — failures are logged but don't
+/// Returns `None` if unavailable. Best-effort — failures are logged but don't
 /// prevent startup.
-pub async fn varlink_get_active_runtime(socket_addr: &str) -> Option<RuntimeConfig> {
+pub async fn varlink_get_runtime_state(socket_addr: &str) -> Option<RuntimeState> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let path = socket_addr.strip_prefix("unix:").unwrap_or(socket_addr);
@@ -797,27 +833,39 @@ pub async fn varlink_get_active_runtime(socket_addr: &str) -> Option<RuntimeConf
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     let resp: serde_json::Value = serde_json::from_slice(&buf[..end]).ok()?;
 
-    let runtimes = resp
-        .get("parameters")
-        .and_then(|p| p.get("runtimes"))
-        .and_then(|r| r.as_array())?;
+    parse_runtime_listing(&resp)
+}
 
-    let active = runtimes
-        .iter()
-        .find(|rt| rt.get("active").and_then(|a| a.as_bool()).unwrap_or(false))?;
-
-    let id = active.get("id").and_then(|v| v.as_str()).map(String::from);
-    let runtime_info = active.get("runtime");
-    let name = runtime_info
-        .and_then(|r| r.get("name"))
-        .and_then(|v| v.as_str())
-        .map(String::from);
-    let version = runtime_info
-        .and_then(|r| r.get("version"))
-        .and_then(|v| v.as_str())
-        .map(String::from);
-
-    Some(RuntimeConfig { id, name, version })
+/// Build the device shadow. `runtime_*` always name the active runtime;
+/// `pending_reboot` is added only while another runtime waits for a reboot.
+pub fn build_shadow(
+    tunnels: bool,
+    keepalive_secs: u64,
+    root_version: Option<u64>,
+    active: Option<&RuntimeConfig>,
+    pending: Option<&RuntimeConfig>,
+) -> serde_json::Value {
+    let mut shadow = serde_json::json!({
+        "type": "shadow",
+        "tunnels": tunnels,
+        "keepalive_secs": keepalive_secs,
+    });
+    if let Some(v) = root_version {
+        shadow["root_version"] = serde_json::json!(v);
+    }
+    if let Some(rt) = active {
+        shadow["runtime_id"] = serde_json::json!(rt.id);
+        shadow["runtime_name"] = serde_json::json!(rt.name);
+        shadow["runtime_version"] = serde_json::json!(rt.version);
+    }
+    if let Some(rt) = pending {
+        shadow["pending_reboot"] = serde_json::json!({
+            "runtime_id": rt.id,
+            "runtime_name": rt.name,
+            "runtime_version": rt.version,
+        });
+    }
+    shadow
 }
 
 /// Call avocadoctl's varlink AddFromUrl over the Unix socket.
@@ -830,7 +878,7 @@ async fn varlink_add_from_url(
     url: &str,
     auth_token: &str,
     artifacts_url: Option<&str>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<AddReply> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let path = socket_addr.strip_prefix("unix:").unwrap_or(socket_addr);
@@ -859,14 +907,52 @@ async fn varlink_add_from_url(
     let resp: serde_json::Value = serde_json::from_slice(&buf[..end])
         .map_err(|e| anyhow::anyhow!("invalid varlink response: {e}"))?;
 
+    parse_add_reply(&resp)
+}
+
+/// What avocadoctl said about a successful AddFromUrl.
+#[derive(Debug, PartialEq, Eq)]
+struct AddReply {
+    /// The update needs a reboot to take effect, whichever the reboot setting is.
+    reboot_required: bool,
+}
+
+/// Read an AddFromUrl varlink reply. A missing or non-boolean `rebootRequired`
+/// (an older avocadoctl) means false. A `RebootPending` error keeps its name at
+/// the start of the text so Connect can recognise it.
+fn parse_add_reply(resp: &serde_json::Value) -> anyhow::Result<AddReply> {
     if let Some(err) = resp.get("error") {
+        let name = err.as_str().unwrap_or("error");
+        if name.ends_with("RebootPending") {
+            let runtime = resp["parameters"]["runtime"].as_str().unwrap_or("");
+            anyhow::bail!("RebootPending: {runtime}");
+        }
         let reason = resp["parameters"]["reason"]
             .as_str()
             .unwrap_or("unknown error");
-        anyhow::bail!("{}: {}", err.as_str().unwrap_or("error"), reason);
+        anyhow::bail!("{}: {}", name, reason);
     }
+    let reboot_required = resp["parameters"]["rebootRequired"]
+        .as_bool()
+        .unwrap_or(false);
+    Ok(AddReply { reboot_required })
+}
 
-    Ok(())
+/// The `update_result` event for an AddFromUrl outcome. `reboot_required` is
+/// present only when true, so Connect sees no new field from an older device.
+fn update_result_event(result: &anyhow::Result<AddReply>) -> serde_json::Value {
+    match result {
+        Ok(reply) => {
+            let mut event = serde_json::json!({"type": "update_result", "success": true});
+            if reply.reboot_required {
+                event["reboot_required"] = serde_json::json!(true);
+            }
+            event
+        }
+        Err(e) => {
+            serde_json::json!({"type": "update_result", "success": false, "error": e.to_string()})
+        }
+    }
 }
 
 /// Call rat over Unix socket, return the response JSON.
@@ -1291,5 +1377,218 @@ mod tests {
             msg.get("tunnel_prn").is_none(),
             "server does not read tunnel_prn; it must not be the lookup key"
         );
+    }
+
+    #[test]
+    fn add_reply_reads_reboot_required_true() {
+        let resp = serde_json::json!({"parameters": {"rebootRequired": true}});
+        assert_eq!(
+            parse_add_reply(&resp).unwrap(),
+            AddReply {
+                reboot_required: true
+            }
+        );
+    }
+
+    #[test]
+    fn add_reply_without_the_field_means_no_reboot() {
+        let resp = serde_json::json!({"parameters": {}});
+        assert!(!parse_add_reply(&resp).unwrap().reboot_required);
+        let bare = serde_json::json!({});
+        assert!(!parse_add_reply(&bare).unwrap().reboot_required);
+    }
+
+    #[test]
+    fn add_reply_non_boolean_field_means_no_reboot() {
+        for v in [
+            serde_json::json!("true"),
+            serde_json::json!(1),
+            serde_json::json!(null),
+        ] {
+            let resp = serde_json::json!({"parameters": {"rebootRequired": v}});
+            assert!(!parse_add_reply(&resp).unwrap().reboot_required);
+        }
+    }
+
+    #[test]
+    fn add_reply_reboot_pending_error_starts_with_the_name_and_carries_the_runtime() {
+        let resp = serde_json::json!({
+            "error": "org.avocado.Runtimes.RebootPending",
+            "parameters": {"runtime": "rt-123"}
+        });
+        let err = parse_add_reply(&resp).unwrap_err();
+        assert_eq!(err.to_string(), "RebootPending: rt-123");
+    }
+
+    #[test]
+    fn add_reply_reboot_pending_error_without_runtime_has_empty_id() {
+        let resp = serde_json::json!({"error": "org.avocado.Runtimes.RebootPending"});
+        let err = parse_add_reply(&resp).unwrap_err();
+        assert_eq!(err.to_string(), "RebootPending: ");
+    }
+
+    #[test]
+    fn add_reply_unrelated_error_keeps_its_text() {
+        let resp = serde_json::json!({
+            "error": "org.avocado.Runtimes.RuntimeNotFound",
+            "parameters": {"reason": "no such runtime"}
+        });
+        let err = parse_add_reply(&resp).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "org.avocado.Runtimes.RuntimeNotFound: no such runtime"
+        );
+        let no_reason = serde_json::json!({"error": "org.avocado.Runtimes.Boom"});
+        assert_eq!(
+            parse_add_reply(&no_reason).unwrap_err().to_string(),
+            "org.avocado.Runtimes.Boom: unknown error"
+        );
+    }
+
+    #[test]
+    fn add_reply_event_for_an_applied_update_has_no_reboot_field() {
+        let ev = update_result_event(&Ok(AddReply {
+            reboot_required: false,
+        }));
+        assert_eq!(
+            ev,
+            serde_json::json!({"type": "update_result", "success": true})
+        );
+    }
+
+    #[test]
+    fn add_reply_event_for_a_deferred_reboot_is_a_success_with_the_flag() {
+        let ev = update_result_event(&Ok(AddReply {
+            reboot_required: true,
+        }));
+        assert_eq!(
+            ev,
+            serde_json::json!({"type": "update_result", "success": true, "reboot_required": true})
+        );
+    }
+
+    #[test]
+    fn add_reply_event_for_reboot_pending_is_a_failure_starting_with_the_name() {
+        let resp = serde_json::json!({
+            "error": "org.avocado.Runtimes.RebootPending",
+            "parameters": {"runtime": "rt-9"}
+        });
+        let ev = update_result_event(&parse_add_reply(&resp));
+        assert_eq!(
+            ev,
+            serde_json::json!({"type": "update_result", "success": false, "error": "RebootPending: rt-9"})
+        );
+    }
+    fn rt(id: &str, name: &str, version: &str) -> RuntimeConfig {
+        RuntimeConfig {
+            id: Some(id.into()),
+            name: Some(name.into()),
+            version: Some(version.into()),
+        }
+    }
+
+    fn listing(pending_on: Option<&str>) -> serde_json::Value {
+        let entry = |id: &str, ver: &str, active: bool| {
+            let mut e = serde_json::json!({
+                "id": id,
+                "active": active,
+                "runtime": {"name": "app", "version": ver},
+            });
+            if pending_on == Some(id) {
+                e["pendingReboot"] = serde_json::json!(true);
+            }
+            e
+        };
+        serde_json::json!({"parameters": {"runtimes": [
+            entry("old", "1.0.0", true),
+            entry("new", "2.0.0", false),
+        ]}})
+    }
+
+    #[test]
+    fn shadow_names_the_pending_runtime_next_to_the_active_one() {
+        let (a, p) = (rt("old", "app", "1.0.0"), rt("new", "app", "2.0.0"));
+        let s = build_shadow(true, 30, Some(3), Some(&a), Some(&p));
+        assert_eq!(
+            s["pending_reboot"],
+            serde_json::json!({
+                "runtime_id": "new", "runtime_name": "app", "runtime_version": "2.0.0"
+            })
+        );
+    }
+
+    #[test]
+    fn shadow_has_no_pending_reboot_key_when_nothing_is_pending() {
+        let a = rt("old", "app", "1.0.0");
+        let s = build_shadow(true, 30, None, Some(&a), None);
+        assert!(s.as_object().unwrap().get("pending_reboot").is_none());
+    }
+
+    #[test]
+    fn shadow_active_fields_are_identical_with_and_without_a_pending_runtime() {
+        let (a, p) = (rt("old", "app", "1.0.0"), rt("new", "app", "2.0.0"));
+        let with = build_shadow(true, 30, Some(3), Some(&a), Some(&p));
+        let without = build_shadow(true, 30, Some(3), Some(&a), None);
+        for k in ["runtime_id", "runtime_name", "runtime_version"] {
+            assert_eq!(with[k], without[k]);
+        }
+        assert_eq!(with["runtime_id"], "old");
+        assert_eq!(with["runtime_version"], "1.0.0");
+    }
+
+    #[test]
+    fn shadow_listing_with_pendingreboot_yields_active_and_pending() {
+        let st = parse_runtime_listing(&listing(Some("new"))).unwrap();
+        assert_eq!(st.active.unwrap().id.as_deref(), Some("old"));
+        let p = st.pending.unwrap();
+        assert_eq!(p.id.as_deref(), Some("new"));
+        assert_eq!(p.version.as_deref(), Some("2.0.0"));
+    }
+
+    #[test]
+    fn shadow_listing_with_only_a_pending_entry_yields_pending_and_no_active() {
+        let resp = serde_json::json!({"parameters": {"runtimes": [{
+            "id": "new",
+            "active": false,
+            "pendingReboot": true,
+            "runtime": {"name": "app", "version": "2.0.0"},
+        }]}});
+        let st = parse_runtime_listing(&resp).unwrap();
+        assert!(st.active.is_none());
+        assert_eq!(st.pending.unwrap().id.as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn shadow_with_only_a_pending_runtime_keeps_pending_and_falls_back_to_config() {
+        let resp = serde_json::json!({"parameters": {"runtimes": [{
+            "id": "new",
+            "active": false,
+            "pendingReboot": true,
+            "runtime": {"name": "app", "version": "2.0.0"},
+        }]}});
+        let st = parse_runtime_listing(&resp);
+        let cfg = rt("cfg", "app", "0.9.0");
+        let s = build_shadow(
+            true,
+            30,
+            None,
+            st.as_ref().and_then(|s| s.active.as_ref()).or(Some(&cfg)),
+            st.as_ref().and_then(|s| s.pending.as_ref()),
+        );
+        assert_eq!(
+            s["pending_reboot"],
+            serde_json::json!({
+                "runtime_id": "new", "runtime_name": "app", "runtime_version": "2.0.0"
+            })
+        );
+        assert_eq!(s["runtime_id"], "cfg");
+        assert_eq!(s["runtime_version"], "0.9.0");
+    }
+
+    #[test]
+    fn shadow_listing_without_pendingreboot_has_no_pending() {
+        let st = parse_runtime_listing(&listing(None)).unwrap();
+        assert_eq!(st.active.unwrap().id.as_deref(), Some("old"));
+        assert!(st.pending.is_none());
     }
 }
