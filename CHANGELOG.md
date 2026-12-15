@@ -30,6 +30,13 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - An avocadoctl that does not send `rebootRequired` behaves as before: no
   `reboot_required` in `update_result` and no `pending_reboot` in the shadow.
 
+### Security
+
+- Bump `x25519-dalek` to 3 (`curve25519-dalek` 5.1.0) for RUSTSEC-2026-0620,
+  and `serde_json` to 1.0.157 for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
+  RUSTSEC-2026-0659.
+- Bump `tokio` to 1.53.3 for RUSTSEC-2026-0386.
+
 ## [0.3.0] - 2026-11-16
 
 ### Added
