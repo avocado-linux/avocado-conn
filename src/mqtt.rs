@@ -8,6 +8,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tracing::{error, info, warn};
 
+use crate::agent::AbortOnDrop;
 use crate::config::{MqttConfig, RuntimeConfig, TunnelConfig};
 use crate::outcome::{self, Record, Status, Trial};
 
@@ -138,6 +139,7 @@ pub async fn connect_and_run(
     runtime: Option<RuntimeConfig>,
     avocadoctl_socket: &str,
     avocadoctl_bin: &str,
+    outcome: &SharedOutcome,
     local_handler: Option<&tokio::sync::mpsc::Sender<String>>,
 ) -> Result<()> {
     // Read root version from avocadoctl (best-effort, don't fail if unavailable)
@@ -229,6 +231,8 @@ pub async fn connect_and_run(
     info!(host = %cfg.host, port = cfg.port, tls = use_tls, client_id = %cfg.client_id, "connecting to MQTT...");
 
     let mut pending: HashMap<String, TunnelPrep> = HashMap::new();
+    // The connection's status read; aborted when the connection ends.
+    let mut _outcome_check: Option<AbortOnDrop> = None;
 
     loop {
         tokio::select! {
@@ -245,27 +249,35 @@ pub async fn connect_and_run(
                         client
                             .publish(&presence_topic, QoS::AtMostOnce, false, [0x01u8])
                             .await?;
-                        // Every connection starts from a fresh watch, so the
-                        // current record is published once per connection.
-                        let mut watch = OutcomeWatch::default();
-                        let seen = check_outcome(&mut watch, avocadoctl_bin).await;
-                        // Send device shadow: capabilities + config + runtime + tuf reported on every connect.
-                        let shadow = build_shadow(
-                            rat_available.load(Ordering::Relaxed),
-                            keepalive_secs,
-                            root_version,
-                            runtime.as_ref(),
-                            pending_runtime.as_ref(),
-                            seen.trial.as_ref(),
-                        );
+                        // Send device shadow: capabilities + config + runtime + tuf
+                        // reported on every connect, with the cached trial. The
+                        // status read runs on a task that queues what it finds
+                        // after this shadow, so a slow avocadoctl cannot hold
+                        // up commands or shutdown.
+                        let (shadow, guard) = {
+                            let (rat, runtime, pending_runtime) =
+                                (rat_available.clone(), runtime.clone(), pending_runtime.clone());
+                            connect_outcome(
+                                outcome,
+                                avocadoctl_bin,
+                                outbox_tx.clone(),
+                                move |trial| {
+                                    build_shadow(
+                                        rat.load(Ordering::Relaxed),
+                                        keepalive_secs,
+                                        root_version,
+                                        runtime.as_ref(),
+                                        pending_runtime.as_ref(),
+                                        trial,
+                                    )
+                                },
+                            )
+                            .await
+                        };
+                        _outcome_check = Some(guard);
                         client
                             .publish(&event_topic, QoS::AtLeastOnce, false, shadow.to_string())
                             .await?;
-                        if let Some(event) = seen.event {
-                            client
-                                .publish(&event_topic, QoS::AtLeastOnce, false, event.to_string())
-                                .await?;
-                        }
                         info!(topic = %cmd_topic, "MQTT subscribed");
                     }
                     Some(Ok(Event::Incoming(Packet::Publish(publish)))) => {
@@ -291,6 +303,7 @@ pub async fn connect_and_run(
                             avocadoctl_bin,
                             outbox_tx,
                             keepalive_secs,
+                            outcome,
                             local_handler,
                         )
                         .await;
@@ -473,6 +486,7 @@ async fn handle_server_message(
     avocadoctl_bin: &str,
     outbox_tx: &tokio::sync::mpsc::UnboundedSender<String>,
     keepalive_secs: u64,
+    outcome: &SharedOutcome,
     local_handler: Option<&tokio::sync::mpsc::Sender<String>>,
 ) -> Vec<String> {
     let msg: serde_json::Value = match serde_json::from_str(text) {
@@ -509,6 +523,7 @@ async fn handle_server_message(
                 let runtime_clone = _runtime.clone();
                 let keepalive = keepalive_secs;
                 let rat = rat_available.clone();
+                let outcome = outcome.clone();
                 tokio::spawn(UPDATES.drain(slot, move || {
                     let (socket, bin, tuf, jwt, artifacts) = (
                         socket.clone(),
@@ -518,6 +533,7 @@ async fn handle_server_message(
                         artifacts.clone(),
                     );
                     let (tx, runtime_clone, rat) = (tx.clone(), runtime_clone.clone(), rat.clone());
+                    let outcome = outcome.clone();
                     async move {
                     let result = varlink_add_from_url(&socket, &tuf, &jwt, Some(&artifacts)).await;
                     let event = update_result_event(&result);
@@ -536,7 +552,7 @@ async fn handle_server_message(
                             if let Some(rt) = new_state.as_ref().and_then(|st| st.active.as_ref()) {
                                 info!(runtime_name = ?rt.name, runtime_version = ?rt.version, "re-read active runtime after update");
                             }
-                            let trial = read_trial(&bin).await;
+                            let trial = refresh_trial(&outcome, &bin).await;
                             let shadow = build_shadow(
                                 rat.load(Ordering::Relaxed),
                                 keepalive,
@@ -978,23 +994,110 @@ impl OutcomeWatch {
     }
 }
 
+/// What the device last told Connect about its update outcome, shared by
+/// every publisher so each change goes out exactly once. `trial` is the last
+/// trial a read reported; an unreadable status leaves it alone, because
+/// dropping `trial` from a shadow tells Connect the trial is over.
+#[derive(Debug, Default)]
+pub struct OutcomeState {
+    watch: OutcomeWatch,
+    pub(crate) trial: Option<Trial>,
+}
+
+/// What a check adds to what was already published.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Update {
+    /// The new trial (`Some(None)` for "ended") when it differs from the
+    /// cached one, so a shadow is due.
+    pub trial: Option<Option<Trial>>,
+    /// The `update_outcome` event to publish after that shadow.
+    pub event: Option<serde_json::Value>,
+}
+
+impl OutcomeState {
+    /// Fold in one check. A failed check proves nothing, so it changes nothing.
+    pub fn apply(&mut self, seen: Observation, failed: bool) -> Update {
+        if failed {
+            return Update::default();
+        }
+        let trial = (seen.trial != self.trial).then(|| {
+            self.trial = seen.trial.clone();
+            seen.trial
+        });
+        Update {
+            trial,
+            event: seen.event,
+        }
+    }
+}
+
+/// The state shared by the connection, the rat probe, the update task and the
+/// outcome loop. Locked only for the instant of a read or write, never across
+/// a subprocess.
+pub type SharedOutcome = Arc<Mutex<OutcomeState>>;
+
+/// The trial in the cached state, for a shadow that must not run avocadoctl.
+pub fn cached_trial(state: &SharedOutcome) -> Option<Trial> {
+    state.lock().unwrap().trial.clone()
+}
+
 /// Read avocadoctl's update status and report what is new since the last
-/// call on `watch`. A failure is logged the first time and never returned as
-/// an error, so it cannot end the connection. The caller publishes `event`.
-pub async fn check_outcome(watch: &mut OutcomeWatch, bin: &str) -> Observation {
+/// call on the shared watch, and whether the read failed. A failure is logged
+/// the first time and never returned as an error, so it cannot end the
+/// connection. The subprocess runs outside the lock; the caller applies the
+/// observation with `OutcomeState::apply` and publishes the result.
+pub async fn check_shared(state: &SharedOutcome, bin: &str) -> (Observation, bool) {
     let result = read_status(bin).await;
     let failure = result.as_ref().err().map(|e| e.to_string());
-    let seen = watch.observe(result);
+    let mut state = state.lock().unwrap();
+    let seen = state.watch.observe(result);
     if let (true, Some(e)) = (seen.newly_failed, failure) {
         warn!("cannot read the update outcome: {e}");
     }
-    seen
+    (seen, state.watch.failing())
 }
 
-/// The runtime in its health trial per avocadoctl, `None` when there is none
-/// or the status cannot be read.
-pub async fn read_trial(bin: &str) -> Option<Trial> {
-    read_status(bin).await.ok().and_then(|s| s.trial)
+/// Re-read the trial into `state` and return it. A failed read keeps the
+/// cached trial. The record is left for the outcome check to publish.
+pub async fn refresh_trial(state: &SharedOutcome, bin: &str) -> Option<Trial> {
+    let read = read_status(bin).await;
+    let mut state = state.lock().unwrap();
+    if let Ok(status) = read {
+        state.trial = status.trial;
+    }
+    state.trial.clone()
+}
+
+/// Start a connection's outcome reporting without waiting on avocadoctl: the
+/// returned shadow carries the cached trial and goes out first. The status
+/// read runs on a task that queues a shadow, if the trial turned out
+/// different, then the `update_outcome` event on `tx`, and ends with the guard.
+pub async fn connect_outcome(
+    state: &SharedOutcome,
+    bin: &str,
+    tx: tokio::sync::mpsc::UnboundedSender<String>,
+    shadow: impl Fn(Option<&Trial>) -> serde_json::Value + Send + 'static,
+) -> (serde_json::Value, AbortOnDrop) {
+    // A new connection publishes the current record again; the trial is kept.
+    let first = {
+        let mut state = state.lock().unwrap();
+        state.watch = OutcomeWatch::default();
+        shadow(state.trial.as_ref())
+    };
+    let (state, bin) = (state.clone(), bin.to_string());
+    let task = tokio::spawn(async move {
+        let (seen, failed) = check_shared(&state, &bin).await;
+        let update = state.lock().unwrap().apply(seen, failed);
+        if let Some(trial) = update.trial
+            && tx.send(shadow(trial.as_ref()).to_string()).is_err()
+        {
+            return;
+        }
+        if let Some(event) = update.event {
+            let _ = tx.send(event.to_string());
+        }
+    });
+    (first, AbortOnDrop(task))
 }
 
 /// Call avocadoctl's varlink AddFromUrl over the Unix socket.
@@ -1261,6 +1364,7 @@ mod tests {
             "/nonexistent-avocadoctl",
             &out_tx,
             30,
+            &SharedOutcome::default(),
             lh,
         )
         .await
@@ -1328,6 +1432,7 @@ mod tests {
             "/nonexistent-avocadoctl",
             &out_tx,
             30,
+            &SharedOutcome::default(),
             None,
         )
         .await;
@@ -1366,6 +1471,7 @@ mod tests {
             "/nonexistent-avocadoctl",
             &out_tx,
             30,
+            &SharedOutcome::default(),
             None,
         )
         .await;
@@ -1917,6 +2023,221 @@ mod tests {
         let seen = check_outcome(&mut watch, bin.to_str().unwrap()).await;
         assert!(seen.event.is_some());
         assert!(!seen.newly_failed);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    async fn check_outcome(watch: &mut OutcomeWatch, bin: &str) -> Observation {
+        watch.observe(read_status(bin).await)
+    }
+
+    /// Like `stub_avocadoctl` but runs `script` as the whole program.
+    fn stub_script(tag: &str, script: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("outcome-state-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("avocadoctl");
+        std::fs::write(&bin, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (dir, bin)
+    }
+
+    fn shared_with(trial: Option<crate::outcome::Trial>) -> SharedOutcome {
+        let state: SharedOutcome = Default::default();
+        state.lock().unwrap().trial = trial;
+        state
+    }
+
+    fn observation(trial: Option<crate::outcome::Trial>) -> Observation {
+        Observation {
+            event: None,
+            trial,
+            newly_failed: false,
+        }
+    }
+
+    const TRIAL_STATUS: &str = r#"{"outcome":"verified","update_id":"u-1","runtime_id":"R1","recorded_at_unix":7,"trial":{"runtime_id":"R2","update_id":"u-3"}}"#;
+
+    #[tokio::test]
+    async fn outcome_state_a_failed_read_keeps_the_previous_trial() {
+        let _guard = STUB_LOCK.lock().await;
+        let (dir, bin) = stub_avocadoctl("keep", TRIAL_STATUS);
+        let state = shared_with(None);
+        let bin_str = bin.to_str().unwrap();
+        assert_eq!(
+            refresh_trial(&state, bin_str).await,
+            Some(trial("R2", "u-3"))
+        );
+        // avocadoctl is gone: the read fails, the cached trial stays.
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            refresh_trial(&state, bin_str).await,
+            Some(trial("R2", "u-3"))
+        );
+        assert_eq!(state.lock().unwrap().trial, Some(trial("R2", "u-3")));
+    }
+
+    #[tokio::test]
+    async fn outcome_state_a_successful_read_without_a_trial_clears_it() {
+        let _guard = STUB_LOCK.lock().await;
+        let (dir, bin) = stub_avocadoctl("clear", r#"{"outcome":null}"#);
+        let state = shared_with(Some(trial("R2", "u-3")));
+        assert_eq!(refresh_trial(&state, bin.to_str().unwrap()).await, None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn outcome_state_a_failed_check_leaves_the_cached_trial_and_publishes_nothing() {
+        let mut state = OutcomeState {
+            trial: Some(trial("R2", "u-3")),
+            ..Default::default()
+        };
+        let update = state.apply(observation(None), true);
+        assert_eq!(update, Update::default());
+        assert_eq!(state.trial, Some(trial("R2", "u-3")));
+    }
+
+    #[test]
+    fn outcome_state_a_trial_is_published_once_and_so_is_its_end() {
+        let mut state = OutcomeState::default();
+        let t = trial("R2", "u-3");
+        let started = state.apply(observation(Some(t.clone())), false);
+        assert_eq!(started.trial, Some(Some(t.clone())));
+        let again = state.apply(observation(Some(t.clone())), false);
+        assert_eq!(again.trial, None);
+        let ended = state.apply(observation(None), false);
+        assert_eq!(ended.trial, Some(None));
+        let after = state.apply(observation(None), false);
+        assert_eq!(after.trial, None);
+    }
+
+    #[tokio::test]
+    async fn outcome_state_a_trial_started_elsewhere_is_not_published_again() {
+        let _guard = STUB_LOCK.lock().await;
+        let (dir, bin) = stub_avocadoctl("elsewhere", TRIAL_STATUS);
+        let state = shared_with(None);
+        let bin_str = bin.to_str().unwrap();
+        // The post-update path sees the trial first and publishes its shadow.
+        refresh_trial(&state, bin_str).await;
+        let (seen, failed) = check_shared(&state, bin_str).await;
+        let update = state.lock().unwrap().apply(seen, failed);
+        assert_eq!(update.trial, None, "already in the shadow that went out");
+        assert!(update.event.is_some(), "the record is still unpublished");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn outcome_state_connect_does_not_wait_on_a_slow_avocadoctl() {
+        let _guard = STUB_LOCK.lock().await;
+        let (dir, bin) = stub_script("slow", "sleep 30");
+        let state = shared_with(Some(trial("R2", "u-3")));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let started = std::time::Instant::now();
+        let (shadow, guard) = tokio::time::timeout(
+            Duration::from_secs(2),
+            connect_outcome(
+                &state,
+                bin.to_str().unwrap(),
+                tx,
+                |t| serde_json::json!({"type": "shadow", "trial": t.map(|t| t.update_id.clone())}),
+            ),
+        )
+        .await
+        .expect("the connection must not wait for avocadoctl");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            shadow,
+            serde_json::json!({"type": "shadow", "trial": "u-3"})
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "nothing queued before the read ends"
+        );
+        drop(guard);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn outcome_state_connect_queues_a_changed_trial_then_the_event() {
+        let _guard = STUB_LOCK.lock().await;
+        let (dir, bin) = stub_avocadoctl("connect", TRIAL_STATUS);
+        let state = shared_with(None);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (shadow, _guard) = connect_outcome(
+            &state,
+            bin.to_str().unwrap(),
+            tx,
+            |t| serde_json::json!({"type": "shadow", "trial": t.map(|t| t.update_id.clone())}),
+        )
+        .await;
+        assert_eq!(shadow, serde_json::json!({"type": "shadow", "trial": null}));
+        let mut next = async || {
+            let m = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("queued in time")
+                .expect("channel open");
+            serde_json::from_str::<serde_json::Value>(&m).unwrap()
+        };
+        assert_eq!(
+            next().await,
+            serde_json::json!({"type": "shadow", "trial": "u-3"})
+        );
+        assert_eq!(next().await["type"], "update_outcome");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn outcome_state_connect_starts_each_connection_with_a_fresh_watch() {
+        let _guard = STUB_LOCK.lock().await;
+        let (dir, bin) = stub_avocadoctl("fresh", &status_json("u-1", "verified"));
+        let state = shared_with(None);
+        let bin_str = bin.to_str().unwrap();
+        let (seen, failed) = check_shared(&state, bin_str).await;
+        assert!(state.lock().unwrap().apply(seen, failed).event.is_some());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (_shadow, _guard) =
+            connect_outcome(&state, bin_str, tx, |_| serde_json::json!({})).await;
+        let m = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the new connection publishes the record again")
+            .unwrap();
+        assert!(m.contains("update_outcome"), "{m}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn outcome_state_a_failed_priming_read_does_not_republish_an_event() {
+        let _guard = STUB_LOCK.lock().await;
+        // First call fails, every later one reports the record.
+        let (dir, bin) = stub_script(
+            "flaky",
+            &format!(
+                "[ -e \"$0.ran\" ] || {{ : > \"$0.ran\"; exit 1; }}\ncat <<'EOF'\n{}\nEOF",
+                status_json("u-1", "verified")
+            ),
+        );
+        let state = shared_with(None);
+        let bin_str = bin.to_str().unwrap();
+        // The record already went out through another path.
+        let first = state
+            .lock()
+            .unwrap()
+            .watch
+            .observe(Ok(crate::outcome::parse_status(&status_json(
+                "u-1", "verified",
+            ))
+            .unwrap()));
+        assert!(first.event.is_some());
+        let (seen, failed) = check_shared(&state, bin_str).await;
+        assert!(failed, "the first read fails");
+        assert_eq!(state.lock().unwrap().apply(seen, failed), Update::default());
+        let (seen, failed) = check_shared(&state, bin_str).await;
+        assert!(!failed);
+        assert_eq!(
+            state.lock().unwrap().apply(seen, failed).event,
+            None,
+            "already published"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

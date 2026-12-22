@@ -31,7 +31,7 @@ async fn probe_rat(socket_path: &str) -> bool {
 const OUTCOME_CHECK_SECS: u64 = 15;
 
 /// Build the device shadow from the live avocadoctl state. `trial` is passed
-/// in because each caller already has it from its own status read.
+/// in from the shared outcome state, so no status read runs here.
 async fn current_shadow(
     rat: bool,
     keepalive_secs: u64,
@@ -54,13 +54,15 @@ async fn current_shadow(
     )
 }
 
-/// Every `period`, run `check` and queue what changed: a shadow when the trial
-/// appeared or ended, then the `update_outcome` event. The first check runs
-/// at once and publishes nothing, since the connection already sent the
-/// current shadow and record. A failed check proves nothing about the trial,
-/// so it changes nothing.
+/// Every `period`, run `check` and queue what `state` says is new: a shadow
+/// when the trial appeared or ended, then the `update_outcome` event. The
+/// connection does its own first read, so none runs here at once. `state` is
+/// shared with every other publisher, so a trial or record another path
+/// already sent is not sent again, and a failed check proves nothing and
+/// changes nothing.
 async fn outcome_loop<C, CF, S, SF>(
     period: Duration,
+    state: mqtt::SharedOutcome,
     tx: tokio::sync::mpsc::UnboundedSender<String>,
     mut check: C,
     shadow: S,
@@ -70,22 +72,18 @@ async fn outcome_loop<C, CF, S, SF>(
     S: Fn(Option<Trial>) -> SF,
     SF: std::future::Future<Output = serde_json::Value>,
 {
-    let mut last_trial = check().await.0.trial;
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
         let (seen, failed) = check().await;
-        if failed {
-            continue;
+        let update = state.lock().unwrap().apply(seen, failed);
+        if let Some(trial) = update.trial
+            && tx.send(shadow(trial).await.to_string()).is_err()
+        {
+            return;
         }
-        if seen.trial != last_trial {
-            last_trial = seen.trial.clone();
-            if tx.send(shadow(seen.trial).await.to_string()).is_err() {
-                return;
-            }
-        }
-        if let Some(event) = seen.event
+        if let Some(event) = update.event
             && tx.send(event.to_string()).is_err()
         {
             return;
@@ -94,7 +92,7 @@ async fn outcome_loop<C, CF, S, SF>(
 }
 
 /// Aborts the task when dropped, so it cannot outlive its scope.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+pub(crate) struct AbortOnDrop(pub(crate) tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -143,6 +141,10 @@ pub async fn run(
 
     let rat_socket_path = tunnel_config.rat_socket_path.clone();
 
+    // What the device last reported about its update outcome, shared by every
+    // task that publishes a shadow or an outcome and kept across reconnects.
+    let outcome = mqtt::SharedOutcome::default();
+
     // Optional local handler bridge; None leaves message handling unchanged.
     // Its events get their own bounded queue so a chatty handler can't grow
     // memory or crowd out conn's own events during an MQTT outage. Without a
@@ -180,7 +182,7 @@ pub async fn run(
         let tx = outbox_tx.clone();
         let keepalive = intervals.keepalive_secs;
         let avocadoctl = avocadoctl_socket.clone();
-        let bin = avocadoctl_bin.clone();
+        let outcome = outcome.clone();
         let rt_cfg = runtime.clone();
         let mut fast_left = if initial { 0 } else { FAST_RAT_PROBES };
         tokio::spawn(async move {
@@ -199,7 +201,7 @@ pub async fn run(
                     );
                     rat.store(now_available, Ordering::Relaxed);
                     // Publish updated shadow so the server knows immediately.
-                    let trial = mqtt::read_trial(&bin).await;
+                    let trial = mqtt::cached_trial(&outcome);
                     let shadow = current_shadow(
                         now_available,
                         keepalive,
@@ -230,18 +232,16 @@ pub async fn run(
                     let rat = rat_available.clone();
                     let cfg_runtime = runtime.clone();
                     let keepalive = intervals.keepalive_secs;
-                    let watch = Arc::new(tokio::sync::Mutex::new(mqtt::OutcomeWatch::default()));
+                    let state = outcome.clone();
+                    let checked = outcome.clone();
                     outcome_loop(
                         Duration::from_secs(OUTCOME_CHECK_SECS),
+                        state,
                         outbox_tx_loop.clone(),
                         move || {
                             let bin = bin.clone();
-                            let watch = watch.clone();
-                            async move {
-                                let mut watch = watch.lock().await;
-                                let seen = mqtt::check_outcome(&mut watch, &bin).await;
-                                (seen, watch.failing())
-                            }
+                            let checked = checked.clone();
+                            async move { mqtt::check_shared(&checked, &bin).await }
                         },
                         move |trial: Option<Trial>| {
                             let socket = socket.clone();
@@ -278,6 +278,7 @@ pub async fn run(
                         runtime.clone(),
                         &avocadoctl_socket,
                         &avocadoctl_bin,
+                        &outcome,
                         local_handler.as_ref(),
                     ),
                 )
@@ -381,8 +382,11 @@ mod tests {
     }
 
     /// Spawns the check loop on a script of results; the last result repeats.
-    /// Returns the receiver of what it published and the number of checks run.
-    fn spawn_loop(
+    /// `initial` is the trial the connection already published, as in the
+    /// shared state `connect_outcome` fills. Returns the receiver of what the
+    /// loop published and the number of checks run.
+    fn spawn_loop_from(
+        initial: Option<Trial>,
         script: Vec<(mqtt::Observation, bool)>,
     ) -> (
         tokio::sync::mpsc::UnboundedReceiver<String>,
@@ -393,8 +397,11 @@ mod tests {
         let checks = Arc::new(AtomicUsize::new(0));
         let queue = Arc::new(Mutex::new(VecDeque::from(script)));
         let counter = checks.clone();
+        let state = mqtt::SharedOutcome::default();
+        state.lock().unwrap().trial = initial;
         let handle = tokio::spawn(outcome_loop(
             Duration::from_secs(OUTCOME_CHECK_SECS),
+            state,
             tx,
             move || {
                 counter.fetch_add(1, Ordering::SeqCst);
@@ -425,6 +432,16 @@ mod tests {
         (rx, checks, handle)
     }
 
+    fn spawn_loop(
+        script: Vec<(mqtt::Observation, bool)>,
+    ) -> (
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        spawn_loop_from(None, script)
+    }
+
     /// Lets spawned tasks run without moving the paused clock.
     async fn settle() {
         for _ in 0..10 {
@@ -442,8 +459,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn outcome_agent_a_changed_record_is_published_within_15_seconds() {
-        let (mut rx, _checks, handle) =
-            spawn_loop(vec![seen(None, None), seen(Some(event("u-9")), None)]);
+        let (mut rx, _checks, handle) = spawn_loop(vec![seen(Some(event("u-9")), None)]);
         settle().await;
         tokio::time::advance(Duration::from_secs(14)).await;
         settle().await;
@@ -456,7 +472,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn outcome_agent_an_unchanged_record_publishes_nothing() {
-        let (mut rx, checks, handle) = spawn_loop(vec![seen(None, Some(trial("R2", "u-3")))]);
+        let (mut rx, checks, handle) = spawn_loop_from(
+            Some(trial("R2", "u-3")),
+            vec![seen(None, Some(trial("R2", "u-3")))],
+        );
         settle().await;
         for _ in 0..4 {
             tokio::time::advance(Duration::from_secs(15)).await;
@@ -464,8 +483,8 @@ mod tests {
         }
         assert_eq!(
             checks.load(Ordering::SeqCst),
-            5,
-            "primed once, then every 15 s"
+            4,
+            "one check every 15 s, none at connect"
         );
         assert!(drain(&mut rx).is_empty());
         handle.abort();
@@ -474,7 +493,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn outcome_agent_an_ended_trial_produces_a_shadow_without_trial() {
         let (mut rx, _checks, handle) =
-            spawn_loop(vec![seen(None, Some(trial("R2", "u-3"))), seen(None, None)]);
+            spawn_loop_from(Some(trial("R2", "u-3")), vec![seen(None, None)]);
         settle().await;
         tokio::time::advance(Duration::from_secs(15)).await;
         settle().await;
@@ -487,10 +506,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn outcome_agent_a_new_trial_produces_a_shadow_with_it_before_the_event() {
-        let (mut rx, _checks, handle) = spawn_loop(vec![
-            seen(None, None),
-            seen(Some(event("u-3")), Some(trial("R2", "u-3"))),
-        ]);
+        let (mut rx, _checks, handle) =
+            spawn_loop(vec![seen(Some(event("u-3")), Some(trial("R2", "u-3")))]);
         settle().await;
         tokio::time::advance(Duration::from_secs(15)).await;
         settle().await;
@@ -510,13 +527,44 @@ mod tests {
             let (o, _) = seen(None, None);
             (o, true)
         };
-        let (mut rx, _checks, handle) =
-            spawn_loop(vec![seen(None, Some(trial("R2", "u-3"))), failed]);
+        let (mut rx, _checks, handle) = spawn_loop_from(Some(trial("R2", "u-3")), vec![failed]);
         settle().await;
         for _ in 0..3 {
             tokio::time::advance(Duration::from_secs(15)).await;
             settle().await;
         }
+        assert!(drain(&mut rx).is_empty());
+        handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outcome_state_a_trial_another_path_started_has_its_end_published_once() {
+        // The post-update path or the connection put the trial in the shared
+        // state; the loop never saw it start but must still report its end.
+        let (mut rx, _checks, handle) =
+            spawn_loop_from(Some(trial("R2", "u-3")), vec![seen(None, None)]);
+        settle().await;
+        for _ in 0..4 {
+            tokio::time::advance(Duration::from_secs(15)).await;
+            settle().await;
+        }
+        assert_eq!(
+            drain(&mut rx),
+            vec![serde_json::json!({"type": "shadow", "trial": null})],
+            "one shadow for the end, nothing on the later checks"
+        );
+        handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outcome_state_a_trial_another_path_already_sent_is_not_sent_again() {
+        let (mut rx, _checks, handle) = spawn_loop_from(
+            Some(trial("R2", "u-3")),
+            vec![seen(None, Some(trial("R2", "u-3")))],
+        );
+        settle().await;
+        tokio::time::advance(Duration::from_secs(15)).await;
+        settle().await;
         assert!(drain(&mut rx).is_empty());
         handle.abort();
     }
@@ -528,6 +576,7 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let checking = outcome_loop(
             Duration::from_secs(OUTCOME_CHECK_SECS),
+            mqtt::SharedOutcome::default(),
             tx,
             move || {
                 counter.fetch_add(1, Ordering::SeqCst);
@@ -545,11 +594,11 @@ mod tests {
             checks.load(Ordering::SeqCst)
         })
         .await;
-        assert_eq!(during, 2, "primed at connect, one tick at 15 s");
+        assert_eq!(during, 1, "one tick at 15 s, none at connect");
 
         // Connection over: nothing may run, however long it stays down.
         tokio::time::advance(Duration::from_secs(120)).await;
         settle().await;
-        assert_eq!(checks.load(Ordering::SeqCst), 2);
+        assert_eq!(checks.load(Ordering::SeqCst), 1);
     }
 }
