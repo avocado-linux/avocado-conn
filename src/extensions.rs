@@ -222,6 +222,25 @@ fn target(msg: &serde_json::Value) -> Option<&str> {
     }
 }
 
+/// The `command_result` for an extension command that no socket takes: the
+/// extension is not installed or not running. `None` for anything else.
+pub fn unavailable(msg: &serde_json::Value) -> Option<String> {
+    if msg.get("type")?.as_str()? != "command" || !valid_key(target(msg)?) {
+        return None;
+    }
+    let extension = target(msg)?;
+    warn!(extension, "no socket for this extension, command refused");
+    Some(
+        serde_json::json!({
+            "type": "command_result",
+            "id": msg.get("id"),
+            "ok": false,
+            "error": "extension_unavailable",
+        })
+        .to_string(),
+    )
+}
+
 /// Validate a control payload from `extension`: a JSON object with an allowed
 /// string `type`. Returns the event to publish, unchanged.
 fn control_event(extension: &str, payload: &[u8]) -> Option<String> {
@@ -543,6 +562,24 @@ mod tests {
         assert_eq!(t(json!({"type":"data_ack"})), None);
         assert_eq!(t(json!({"type":"other","extension":"logging"})), None);
         assert_eq!(t(json!({"command":"logging.boots"})), None);
+    }
+
+    #[test]
+    fn only_extension_commands_get_extension_unavailable() {
+        let reply = unavailable(&json!({"type":"command","id":"c1","command":"logging.boots"}))
+            .expect("a reply");
+        assert_eq!(
+            serde_json::from_str::<Value>(&reply).unwrap(),
+            json!({"type":"command_result","id":"c1","ok":false,"error":"extension_unavailable"})
+        );
+        for msg in [
+            json!({"type":"command","id":"c2","command":"provision"}),
+            json!({"type":"command","id":"c3","command":"Bad.key"}),
+            json!({"type":"data_ack","extension":"logging","frame_id":"f"}),
+            json!({"type":"other","command":"logging.boots"}),
+        ] {
+            assert!(unavailable(&msg).is_none(), "{msg}");
+        }
     }
 
     #[test]
