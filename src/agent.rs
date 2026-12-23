@@ -78,8 +78,8 @@ pub async fn run(
         tx
     });
 
-    // Extension sockets in /run/avocado/extensions. With none there, nothing
-    // runs.
+    // Extension sockets in /run/avocado/extension-sockets. With none there,
+    // nothing runs.
     let mut extensions =
         crate::extensions::Extensions::start(mqtt_cfg.username.clone(), handler_events_tx.clone());
 

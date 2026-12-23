@@ -10,11 +10,15 @@ Minimum version: avocado-conn 0.4.0 (planned, not released).
 
 ## Socket location
 
-Each extension listens on `/run/avocado/extensions/<key>.sock`. The socket
-must have mode 0600 and the owner root.
+Each extension listens on `/run/avocado/extension-sockets/<key>.sock`. The
+socket must have mode 0600 and the owner root.
+
+This directory is not `/run/avocado/extensions`. avocadoctl uses that
+directory for the merged extension images.
 
 The extension key must match `^[a-z][a-z0-9_-]{0,31}$`. conn ignores a socket
-with a file name that does not match.
+with a file name that does not match. conn also ignores all entries that are
+not sockets, for example files, directories and symbolic links.
 
 conn scans the directory when it starts and every 5 s. It connects to each
 socket that it finds. If a connection drops, conn connects again with a
@@ -27,7 +31,7 @@ does not exist, conn operates as before.
 The extension service creates the directory with these unit settings:
 
 ```
-RuntimeDirectory=avocado/extensions
+RuntimeDirectory=avocado/extension-sockets
 RuntimeDirectoryPreserve=yes
 ```
 
@@ -158,7 +162,7 @@ merges, conn will use the trial state from that change instead.
 
 ## Example extension loop
 
-1. Listen on `/run/avocado/extensions/<key>.sock` with mode 0600.
+1. Listen on `/run/avocado/extension-sockets/<key>.sock` with mode 0600.
 2. Accept the connection from conn. Read `conn_state`.
 3. Send data frames (kind 2). Keep each frame until its `data_ack` comes.
 4. If no `data_ack` comes in 60 s, send the frame again.

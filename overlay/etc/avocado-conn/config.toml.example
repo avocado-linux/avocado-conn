@@ -88,6 +88,6 @@ keepalive_secs = 30
 # socket = "/run/my-handler/api.sock"
 #
 # Extensions (observability, logging) need no setting here: conn connects
-# to each socket in /run/avocado/extensions/. Commands for an extension
-# without a socket still go to the local handler. See
+# to each socket in /run/avocado/extension-sockets/. Commands for an
+# extension without a socket still go to the local handler. See
 # docs/extension-sockets.md.
