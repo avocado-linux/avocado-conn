@@ -224,6 +224,25 @@ pub async fn run(
         let outbox_tx_loop = outbox_tx.clone();
         async move {
             loop {
+                let connection = mqtt::connect_and_run(
+                    &mqtt_cfg,
+                    intervals.keepalive_secs,
+                    tunnel_config.clone(),
+                    tunnels.clone(),
+                    &mut outbox_rx,
+                    &mut handler_events_rx,
+                    &outbox_tx_loop,
+                    &mut shutdown_rx,
+                    rat_available.clone(),
+                    &api_url,
+                    tuf_url.as_deref(),
+                    artifacts_url.as_deref(),
+                    runtime.clone(),
+                    &avocadoctl_socket,
+                    &avocadoctl_bin,
+                    &outcome,
+                    local_handler.as_ref(),
+                );
                 // Outcome checks live only as long as the connection and start
                 // over, with their own watch, on every reconnect.
                 let checks = {
@@ -260,30 +279,8 @@ pub async fn run(
                         },
                     )
                 };
-                match while_connected(
-                    checks,
-                    mqtt::connect_and_run(
-                        &mqtt_cfg,
-                        intervals.keepalive_secs,
-                        tunnel_config.clone(),
-                        tunnels.clone(),
-                        &mut outbox_rx,
-                        &mut handler_events_rx,
-                        &outbox_tx_loop,
-                        &mut shutdown_rx,
-                        rat_available.clone(),
-                        &api_url,
-                        tuf_url.as_deref(),
-                        artifacts_url.as_deref(),
-                        runtime.clone(),
-                        &avocadoctl_socket,
-                        &avocadoctl_bin,
-                        &outcome,
-                        local_handler.as_ref(),
-                    ),
-                )
-                .await
-                {
+                let result = while_connected(checks, connection).await;
+                match result {
                     Ok(()) => {
                         info!("MQTT connection closed cleanly");
                     }
