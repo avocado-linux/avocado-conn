@@ -63,8 +63,9 @@ pub async fn run(
 
     // Optional local handler bridge; None leaves message handling unchanged.
     // Its events get their own bounded queue so a chatty handler can't grow
-    // memory or crowd out conn's own events during an MQTT outage. Without a
-    // handler the sender is just held, so the queue never yields.
+    // memory or crowd out conn's own events during an MQTT outage. Extension
+    // control events use the same queue. Without a handler or an extension the
+    // queue never yields.
     let (handler_events_tx, mut handler_events_rx) =
         tokio::sync::mpsc::channel::<String>(crate::local_handler::EVENTS);
     let local_handler = local_handler_socket.map(|socket| {
@@ -76,6 +77,11 @@ pub async fn run(
         ));
         tx
     });
+
+    // Extension sockets in /run/avocado/extensions. With none there, nothing
+    // runs.
+    let mut extensions =
+        crate::extensions::Extensions::start(mqtt_cfg.username.clone(), handler_events_tx.clone());
 
     // Expiry watchdog — independent of MQTT connection state.
     {
@@ -148,7 +154,7 @@ pub async fn run(
         let outbox_tx_loop = outbox_tx.clone();
         async move {
             loop {
-                match mqtt::connect_and_run(
+                let result = mqtt::connect_and_run(
                     &mqtt_cfg,
                     intervals.keepalive_secs,
                     tunnel_config.clone(),
@@ -164,9 +170,11 @@ pub async fn run(
                     runtime.clone(),
                     &avocadoctl_socket,
                     local_handler.as_ref(),
+                    &mut extensions,
                 )
-                .await
-                {
+                .await;
+                extensions.set_connected(false);
+                match result {
                     Ok(()) => {
                         info!("MQTT connection closed cleanly");
                     }

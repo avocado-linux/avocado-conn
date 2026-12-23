@@ -73,6 +73,11 @@ impl UpdateGate {
     }
 }
 
+/// True while conn is applying a runtime update.
+pub(crate) fn update_running() -> bool {
+    UPDATES.in_flight.load(Ordering::SeqCst)
+}
+
 /// Held while updates run; releases the slot on drop, including on a panic,
 /// so a failed update can never disable updates for the process lifetime.
 struct UpdateSlot(&'static UpdateGate);
@@ -137,6 +142,7 @@ pub async fn connect_and_run(
     runtime: Option<RuntimeConfig>,
     avocadoctl_socket: &str,
     local_handler: Option<&tokio::sync::mpsc::Sender<String>>,
+    extensions: &mut crate::extensions::Extensions,
 ) -> Result<()> {
     // Read root version from avocadoctl (best-effort, don't fail if unavailable)
     let root_version = varlink_get_root_version(avocadoctl_socket).await;
@@ -259,6 +265,7 @@ pub async fn connect_and_run(
                         client
                             .publish(&event_topic, QoS::AtLeastOnce, false, shadow.to_string())
                             .await?;
+                        extensions.set_connected(true);
                         info!(topic = %cmd_topic, "MQTT subscribed");
                     }
                     Some(Ok(Event::Incoming(Packet::Publish(publish)))) => {
@@ -284,6 +291,7 @@ pub async fn connect_and_run(
                             outbox_tx,
                             keepalive_secs,
                             local_handler,
+                            extensions,
                         )
                         .await;
                         for reply in replies {
@@ -326,6 +334,18 @@ pub async fn connect_and_run(
                     error!("failed to publish outbox message: {e}");
                     el_task.abort();
                     bail!("outbox publish failed: {e}");
+                }
+            }
+            // Extension data goes last: only when conn's own queues are empty.
+            // A failed publish drops the frame (the extension sends it again
+            // after its ack timeout) and never ends the session.
+            Some(frame) = extensions.next_data(), if outbox.is_empty() && handler_events.is_empty() => {
+                let topic = format!("data/{device_id}/{}", frame.extension);
+                if let Err(e) = client
+                    .publish(&topic, QoS::AtLeastOnce, false, frame.payload)
+                    .await
+                {
+                    warn!(extension = %frame.extension, "extension data publish failed, frame dropped: {e}");
                 }
             }
             _ = shutdown.changed() => {
@@ -465,6 +485,7 @@ async fn handle_server_message(
     outbox_tx: &tokio::sync::mpsc::UnboundedSender<String>,
     keepalive_secs: u64,
     local_handler: Option<&tokio::sync::mpsc::Sender<String>>,
+    extensions: &crate::extensions::Extensions,
 ) -> Vec<String> {
     let msg: serde_json::Value = match serde_json::from_str(text) {
         Ok(m) => m,
@@ -709,8 +730,12 @@ async fn handle_server_message(
             vec![]
         }
 
-        // Not ours: hand it to the local handler, if one is configured.
+        // Not ours: hand it to its extension, else to the local handler, if
+        // one is configured.
         Some(ty) => {
+            if extensions.route(&msg) {
+                return vec![];
+            }
             if let Some(tx) = local_handler
                 && tx.try_send(msg.to_string()).is_err()
             {
@@ -1028,6 +1053,14 @@ mod tests {
     }
 
     async fn handle(text: &str, lh: Option<&tokio::sync::mpsc::Sender<String>>) -> Vec<String> {
+        handle_with(text, lh, &crate::extensions::Extensions::idle()).await
+    }
+
+    async fn handle_with(
+        text: &str,
+        lh: Option<&tokio::sync::mpsc::Sender<String>>,
+        extensions: &crate::extensions::Extensions,
+    ) -> Vec<String> {
         let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
         handle_server_message(
             text,
@@ -1044,8 +1077,41 @@ mod tests {
             &out_tx,
             30,
             lh,
+            extensions,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn extension_messages_go_to_their_extension_and_the_rest_to_the_local_handler() {
+        let extensions = crate::extensions::Extensions::idle();
+        let (extension_tx, mut extension_rx) = tokio::sync::mpsc::channel(4);
+        extensions.insert_route("observability", extension_tx);
+        let (lh_tx, mut lh_rx) = tokio::sync::mpsc::channel(4);
+
+        for msg in [
+            r#"{"type":"command","id":"1","command":"observability.send_now"}"#,
+            r#"{"type":"data_ack","extension":"observability","frame_id":"f"}"#,
+        ] {
+            assert!(handle_with(msg, Some(&lh_tx), &extensions).await.is_empty());
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&extension_rx.try_recv().unwrap())
+                    .unwrap(),
+                serde_json::from_str::<serde_json::Value>(msg).unwrap()
+            );
+            assert!(lh_rx.try_recv().is_err());
+        }
+        // No socket for the extension, or no extension prefix: the local
+        // handler, as before.
+        for msg in [
+            r#"{"type":"command","id":"2","command":"logging.boots"}"#,
+            r#"{"type":"command","id":"3","command":"provision"}"#,
+            r#"{"type":"data_ack","extension":"logging","frame_id":"f"}"#,
+        ] {
+            handle_with(msg, Some(&lh_tx), &extensions).await;
+            assert!(lh_rx.try_recv().is_ok(), "{msg}");
+            assert!(extension_rx.try_recv().is_err());
+        }
     }
 
     #[tokio::test]
@@ -1110,6 +1176,7 @@ mod tests {
             &out_tx,
             30,
             None,
+            &crate::extensions::Extensions::idle(),
         )
         .await;
         assert_eq!(replies.len(), 2, "{replies:?}");
@@ -1147,6 +1214,7 @@ mod tests {
             &out_tx,
             30,
             None,
+            &crate::extensions::Extensions::idle(),
         )
         .await;
         assert_eq!(replies.len(), 1);

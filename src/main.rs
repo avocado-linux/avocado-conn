@@ -7,6 +7,7 @@ mod agent;
 mod claim;
 mod config;
 mod device_id;
+mod extensions;
 mod local_handler;
 mod mqtt;
 mod os_release;
