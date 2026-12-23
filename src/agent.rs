@@ -83,7 +83,7 @@ pub async fn run(
     let mut extensions =
         crate::extensions::Extensions::start(mqtt_cfg.username.clone(), handler_events_tx.clone());
 
-    // Expiry watchdog — independent of MQTT connection state.
+    // Expiry watchdog: independent of MQTT connection state.
     {
         let tunnels = active_tunnels.clone();
         let cfg = tunnel_config.clone();
@@ -93,7 +93,7 @@ pub async fn run(
         });
     }
 
-    // Rat availability watchdog — re-probes the rat socket every 30s and
+    // Rat availability watchdog: re-probes the rat socket every 30s and
     // publishes an updated shadow if the value changes. This handles both
     // boot races (rat starts after conn) and runtime restarts of rat. If the
     // startup probe missed rat, the first few re-probes come fast: after an OTA
@@ -184,7 +184,7 @@ pub async fn run(
                 }
 
                 if *shutdown_rx.borrow() {
-                    info!("shutdown signaled — not reconnecting");
+                    info!("shutdown signaled: not reconnecting");
                     break;
                 }
 
@@ -192,7 +192,7 @@ pub async fn run(
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(5)) => {}
                     _ = shutdown_rx.changed() => {
-                        info!("shutdown signaled during reconnect delay — exiting");
+                        info!("shutdown signaled during reconnect delay: exiting");
                         break;
                     }
                 }
@@ -216,7 +216,7 @@ pub async fn run(
         info!("received SIGINT");
     }
 
-    info!("shutting down — closing active tunnels");
+    info!("shutting down: closing active tunnels");
 
     mqtt::shutdown_tunnels(&active_tunnels, &tunnel_config, &outbox_tx).await;
 

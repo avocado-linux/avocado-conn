@@ -174,7 +174,7 @@ pub async fn connect_and_run(
     // bigger packet; with a persistent session the broker then redelivers
     // the same QoS1 message forever.
     options.set_max_packet_size(MAX_PACKET, MAX_PACKET);
-    // Persistent session — EMQX queues cmd/+ messages while device is offline.
+    // Persistent session: EMQX queues cmd/+ messages while device is offline.
     options.set_clean_session(false);
     // LWT: broker publishes 0x00 to presence/{device_id} on unexpected disconnect.
     options.set_last_will(rumqttc::LastWill::new(
@@ -201,7 +201,7 @@ pub async fn connect_and_run(
 
     let (client, mut eventloop) = AsyncClient::new(options, 64);
 
-    // Poll the eventloop in a background task — rumqttc requires continuous polling
+    // Poll the eventloop in a background task: rumqttc requires continuous polling
     // to process both outgoing publishes and incoming packets.
     // Unbounded so el_task never stops polling: a full channel here stalled
     // the eventloop, which stopped draining the request queue that
@@ -237,7 +237,7 @@ pub async fn connect_and_run(
             result = evt_rx.recv() => {
                 match result {
                     None => {
-                        // el_task exited — connection dropped or send channel closed.
+                        // el_task exited: connection dropped or send channel closed.
                         bail!("MQTT eventloop exited unexpectedly");
                     }
                     Some(Ok(Event::Incoming(Packet::ConnAck(_)))) => {
@@ -349,7 +349,7 @@ pub async fn connect_and_run(
                 }
             }
             _ = shutdown.changed() => {
-                info!("graceful shutdown — draining outbox and disconnecting MQTT");
+                info!("graceful shutdown: draining outbox and disconnecting MQTT");
                 // Drain tunnel_close notifications queued by shutdown_tunnels.
                 while let Ok(msg) = outbox.try_recv() {
                     if let Err(e) = client
@@ -408,19 +408,19 @@ pub async fn shutdown_tunnels(
     };
 
     for tunnel_id in tunnels {
-        info!(tunnel_id, "graceful shutdown — closing tunnel via rat");
+        info!(tunnel_id, "graceful shutdown: closing tunnel via rat");
         let req = serde_json::json!({"command": "close", "id": tunnel_id});
         match rat_call(tunnel_cfg, &req).await {
             Ok(_) => info!(tunnel_id, "graceful shutdown closed tunnel"),
             Err(e) => warn!(tunnel_id, "graceful shutdown rat close failed: {e:#}"),
         }
-        // Queue server notification — MQTT loop drains these before closing.
+        // Queue server notification: MQTT loop drains these before closing.
         let msg = tunnel_close_msg(&tunnel_id);
         let _ = outbox.send(msg);
     }
 }
 
-/// Expiry watchdog — runs independently of the MQTT connection.
+/// Expiry watchdog: runs independently of the MQTT connection.
 ///
 /// Every 30 seconds, checks the active tunnel map for any tunnels whose
 /// `expires_at` has passed and closes them via rat. This is the fallback
@@ -439,10 +439,10 @@ pub async fn expiry_watchdog(
             let map = active_tunnels.lock().unwrap();
             for (id, (exp, _)) in map.iter() {
                 let remaining = (*exp).saturating_sub(now);
-                info!(tunnel_id = %id, expiry_unix = exp, now, remaining_secs = remaining, "watchdog tick — active tunnel");
+                info!(tunnel_id = %id, expiry_unix = exp, now, remaining_secs = remaining, "watchdog tick: active tunnel");
             }
             if map.is_empty() {
-                info!(now, "watchdog tick — no active tunnels");
+                info!(now, "watchdog tick: no active tunnels");
             }
             map.iter()
                 .filter(|&(_, (exp, _))| *exp <= now)
@@ -451,7 +451,7 @@ pub async fn expiry_watchdog(
         };
 
         for tunnel_id in expired {
-            warn!(tunnel_id, "tunnel TTL elapsed locally — closing interface");
+            warn!(tunnel_id, "tunnel TTL elapsed locally: closing interface");
             let req = serde_json::json!({"command": "close", "id": tunnel_id});
             match rat_call(&tunnel_cfg, &req).await {
                 Ok(_) => info!(tunnel_id, "expiry watchdog closed tunnel"),
@@ -494,23 +494,23 @@ async fn handle_server_message(
 
     // Integer type codes: minimal payload for cellular/metered devices.
     // type=0 → runtime update available. TUF and artifact URLs come from device
-    // config (set during provisioning) — the API is not in the runtime fetch path.
+    // config (set during provisioning): the API is not in the runtime fetch path.
     if msg["type"].as_u64() == Some(0) {
         match (tuf_url, artifacts_url) {
             (Some(tuf), Some(artifacts)) => {
-                // A nudge carries no target — it just means "fetch whatever your
+                // A nudge carries no target: it just means "fetch whatever your
                 // TUF repo now serves". Running two at once would duplicate the
                 // download and race on the runtime directory and active symlink,
                 // so a nudge mid-update queues one more pass instead.
                 let Some(slot) = UPDATES.nudge() else {
-                    info!("runtime update in progress — will check again after it");
+                    info!("runtime update in progress: will check again after it");
                     return vec![];
                 };
 
                 info!(
                     tuf_url = tuf,
                     artifacts_url = artifacts,
-                    "runtime update available — calling avocadoctl via varlink"
+                    "runtime update available: calling avocadoctl via varlink"
                 );
                 let tuf = tuf.to_string();
                 let artifacts = artifacts.to_string();
@@ -696,7 +696,7 @@ async fn handle_server_message(
             let tunnel_id = msg["tunnel_id"].as_str().unwrap_or("").to_string();
             pending.remove(&tunnel_id);
             active_tunnels.lock().unwrap().remove(&tunnel_id);
-            info!(tunnel_id, "tunnel_closed — tearing down interface");
+            info!(tunnel_id, "tunnel_closed: tearing down interface");
             let req = serde_json::json!({"command": "close", "id": tunnel_id});
             if let Err(e) = rat_call(cfg, &req).await {
                 warn!(tunnel_id, "rat close failed (may already be down): {e:#}");
@@ -750,7 +750,7 @@ async fn handle_server_message(
 /// Query the device's root.json version via avocadoctl's varlink Show method.
 ///
 /// Returns `Some(version)` if root.json exists, `None` if unavailable.
-/// Best-effort — failures are logged but don't prevent startup.
+/// Best-effort: failures are logged but don't prevent startup.
 pub async fn varlink_get_root_version(socket_addr: &str) -> Option<u64> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -791,7 +791,7 @@ pub async fn varlink_get_root_version(socket_addr: &str) -> Option<u64> {
 /// Query the active runtime via avocadoctl's varlink List method.
 ///
 /// Returns `Some(RuntimeConfig)` with the active runtime's id/name/version,
-/// or `None` if unavailable. Best-effort — failures are logged but don't
+/// or `None` if unavailable. Best-effort: failures are logged but don't
 /// prevent startup.
 pub async fn varlink_get_active_runtime(socket_addr: &str) -> Option<RuntimeConfig> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

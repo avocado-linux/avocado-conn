@@ -36,7 +36,7 @@ async fn main() -> Result<()> {
     // Defense-in-depth: Cargo.toml pins the dep graph so `ring` is the
     // only crypto provider in the tree, and rustls 0.23 auto-picks when
     // there's a single provider. Installing it explicitly here belts the
-    // suspenders — if a future transitive change accidentally re-adds a
+    // suspenders: if a future transitive change accidentally re-adds a
     // second provider on this same rustls 0.23 crate before CI catches it,
     // the explicit install ensures `ring` stays the default.
     //
@@ -73,7 +73,7 @@ async fn main() -> Result<()> {
 }
 
 async fn run_daemon(config: AgentConfig) -> Result<()> {
-    // Phase 1: Resolve credentials — either from saved state, by claiming, or
+    // Phase 1: Resolve credentials: either from saved state, by claiming, or
     // from the static [mqtt] config section.
     let (mqtt_cfg, tuf_url, artifacts_url) = if let Some(state) = config.load_claimed_state()? {
         info!(device_id = %state.device_id, "loaded saved credentials");
@@ -106,7 +106,7 @@ async fn run_daemon(config: AgentConfig) -> Result<()> {
             }
             Err(_) => {
                 // 409 identifier_taken, invalid/expired token, malformed
-                // request, etc. Retrying cannot recover — stay alive and idle
+                // request, etc. Retrying cannot recover: stay alive and idle
                 // until operator intervention (config fix, stale device
                 // record cleanup, new token) triggers a process restart.
                 // Crash-looping here would mean systemd immediately
@@ -176,7 +176,7 @@ mod tests {
     /// - rustls API drift that breaks the build path mqtt.rs depends on.
     ///
     /// Does NOT catch: someone removing the `install_default()` call from
-    /// `main()` — `cargo test` runs in its own process, separate from main,
+    /// `main()`: `cargo test` runs in its own process, separate from main,
     /// so this test does its own install. With the current dep graph
     /// (single provider), removing the install would still work because
     /// rustls auto-picks when only one provider is registered; the install
@@ -184,7 +184,7 @@ mod tests {
     #[test]
     fn rustls_provider_can_build_client_config() {
         // Install ring for this test process. Returns Err if another test
-        // in the same process installed first — ignore; we just need *some*
+        // in the same process installed first: ignore; we just need *some*
         // default registered before the builder runs.
         let _ = rustls::crypto::ring::default_provider().install_default();
 
