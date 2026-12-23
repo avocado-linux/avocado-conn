@@ -38,6 +38,10 @@ pub async fn run(
     avocadoctl_socket: String,
     local_handler_socket: Option<String>,
 ) -> Result<()> {
+    match crate::os_release::target() {
+        Some(target) => info!(target, "Avocado target from os-release"),
+        None => info!("no AVOCADO_TARGET in os-release; the shadow has no target"),
+    }
     let initial = probe_rat(&tunnel_config.rat_socket_path).await;
     let rat_available = Arc::new(AtomicBool::new(initial));
     info!(rat_available = initial, "rat probe complete");
@@ -117,6 +121,7 @@ pub async fn run(
                         "tunnels": now_available,
                         "keepalive_secs": keepalive,
                     });
+                    crate::os_release::add_target(&mut shadow);
                     if let Some(v) = mqtt::varlink_get_root_version(&avocadoctl).await {
                         shadow["root_version"] = serde_json::json!(v);
                     }
