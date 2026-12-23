@@ -33,7 +33,24 @@ RuntimeDirectoryPreserve=yes
 
 Only root can write to `/run`, so only a root process can add a socket.
 
-## Framing
+## Extensions in the device shadow
+
+conn adds the keys of the extensions that have a socket to each shadow
+that it publishes on `event/<id>`. The list is sorted. The field is at the
+top level, next to `tunnels`:
+
+```json
+{"type":"shadow","tunnels":true,"keepalive_secs":30,"extensions":["logging","observability"],"runtime_id":"...","runtime_name":"...","runtime_version":"...","root_version":1}
+```
+
+With no sockets, the list is empty (`"extensions":[]`). A key is in the
+list when its socket file is in the directory, also when the extension is
+not accepting connections at that time.
+
+conn publishes a new shadow when the set of keys changes, at the next scan
+(at most 5 s later). If the set does not change, conn publishes no extra
+shadow.
+
 
 Both directions use the same framing:
 

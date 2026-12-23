@@ -27,6 +27,9 @@ and the project uses [Semantic Versioning](https://semver.org/).
   socket gets `command_result` with `"ok":false` and
   `"error":"extension_unavailable"` at once, so Connect does not wait for
   it to expire. With `[local_handler]` configured, nothing changes.
+- The shadow has `"extensions"`: the sorted keys of the extensions with a
+  socket, for example `["logging","observability"]`. conn publishes a new
+  shadow when this set changes.
 
 ## [0.3.0] - 2026-11-16
 

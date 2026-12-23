@@ -252,6 +252,7 @@ pub async fn connect_and_run(
                             "type": "shadow",
                             "tunnels": rat_available.load(Ordering::Relaxed),
                             "keepalive_secs": keepalive_secs,
+                            "extensions": *extensions.keys().borrow(),
                         });
                         if let Some(rt) = &runtime {
                             shadow["runtime_id"] = serde_json::json!(rt.id);
@@ -520,10 +521,12 @@ async fn handle_server_message(
                 let runtime_clone = _runtime.clone();
                 let keepalive = keepalive_secs;
                 let rat = rat_available.clone();
+                let keys = extensions.keys();
                 tokio::spawn(UPDATES.drain(slot, move || {
                     let (socket, tuf, jwt, artifacts) =
                         (socket.clone(), tuf.clone(), jwt.clone(), artifacts.clone());
                     let (tx, runtime_clone, rat) = (tx.clone(), runtime_clone.clone(), rat.clone());
+                    let keys = keys.clone();
                     async move {
                     let event = match varlink_add_from_url(&socket, &tuf, &jwt, Some(&artifacts))
                         .await
@@ -537,6 +540,7 @@ async fn handle_server_message(
                                 "type": "shadow",
                                 "tunnels": rat.load(Ordering::Relaxed),
                                 "keepalive_secs": keepalive,
+                                "extensions": *keys.borrow(),
                             });
                             crate::os_release::add_target(&mut shadow);
                             if let Some(v) = new_rv {

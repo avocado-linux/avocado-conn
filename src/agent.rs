@@ -97,7 +97,8 @@ pub async fn run(
     // publishes an updated shadow if the value changes. This handles both
     // boot races (rat starts after conn) and runtime restarts of rat. If the
     // startup probe missed rat, the first few re-probes come fast: after an OTA
-    // activation conn can start before rat binds its socket.
+    // activation conn can start before rat binds its socket. A change in the
+    // set of extension sockets also publishes an updated shadow.
     {
         let rat = rat_available.clone();
         let socket_path = rat_socket_path.clone();
@@ -106,42 +107,62 @@ pub async fn run(
         let avocadoctl = avocadoctl_socket.clone();
         let rt_cfg = runtime.clone();
         let mut fast_left = if initial { 0 } else { FAST_RAT_PROBES };
+        let mut keys = extensions.keys();
+        keys.borrow_and_update();
         tokio::spawn(async move {
+            let probe = tokio::time::sleep(next_rat_probe_delay(&mut fast_left));
+            tokio::pin!(probe);
+            let mut keys_open = true;
             loop {
-                tokio::time::sleep(next_rat_probe_delay(&mut fast_left)).await;
-                let now_available = probe_rat(&socket_path).await;
-                if now_available {
-                    fast_left = 0;
-                }
-                let was_available = rat.load(Ordering::Relaxed);
-                if now_available != was_available {
-                    info!(
-                        was = was_available,
-                        now = now_available,
-                        "rat availability changed"
-                    );
-                    rat.store(now_available, Ordering::Relaxed);
-                    // Publish updated shadow so the server knows immediately.
-                    let mut shadow = serde_json::json!({
-                        "type": "shadow",
-                        "tunnels": now_available,
-                        "keepalive_secs": keepalive,
-                    });
-                    crate::os_release::add_target(&mut shadow);
-                    if let Some(v) = mqtt::varlink_get_root_version(&avocadoctl).await {
-                        shadow["root_version"] = serde_json::json!(v);
+                tokio::select! {
+                    _ = &mut probe => {
+                        probe
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + next_rat_probe_delay(&mut fast_left));
+                        let now_available = probe_rat(&socket_path).await;
+                        if now_available {
+                            fast_left = 0;
+                        }
+                        let was_available = rat.load(Ordering::Relaxed);
+                        if now_available == was_available {
+                            continue;
+                        }
+                        info!(
+                            was = was_available,
+                            now = now_available,
+                            "rat availability changed"
+                        );
+                        rat.store(now_available, Ordering::Relaxed);
                     }
-                    if let Some(rt) = mqtt::varlink_get_active_runtime(&avocadoctl).await {
-                        shadow["runtime_id"] = serde_json::json!(rt.id);
-                        shadow["runtime_name"] = serde_json::json!(rt.name);
-                        shadow["runtime_version"] = serde_json::json!(rt.version);
-                    } else if let Some(ref rt) = rt_cfg {
-                        shadow["runtime_id"] = serde_json::json!(rt.id);
-                        shadow["runtime_name"] = serde_json::json!(rt.name);
-                        shadow["runtime_version"] = serde_json::json!(rt.version);
+                    changed = keys.changed(), if keys_open => {
+                        if changed.is_err() {
+                            keys_open = false;
+                            continue;
+                        }
+                        info!(extensions = ?*keys.borrow_and_update(), "extension sockets changed");
                     }
-                    let _ = tx.send(shadow.to_string());
                 }
+                // Publish updated shadow so the server knows immediately.
+                let mut shadow = serde_json::json!({
+                    "type": "shadow",
+                    "tunnels": rat.load(Ordering::Relaxed),
+                    "keepalive_secs": keepalive,
+                    "extensions": *keys.borrow(),
+                });
+                crate::os_release::add_target(&mut shadow);
+                if let Some(v) = mqtt::varlink_get_root_version(&avocadoctl).await {
+                    shadow["root_version"] = serde_json::json!(v);
+                }
+                if let Some(rt) = mqtt::varlink_get_active_runtime(&avocadoctl).await {
+                    shadow["runtime_id"] = serde_json::json!(rt.id);
+                    shadow["runtime_name"] = serde_json::json!(rt.name);
+                    shadow["runtime_version"] = serde_json::json!(rt.version);
+                } else if let Some(ref rt) = rt_cfg {
+                    shadow["runtime_id"] = serde_json::json!(rt.id);
+                    shadow["runtime_name"] = serde_json::json!(rt.name);
+                    shadow["runtime_version"] = serde_json::json!(rt.version);
+                }
+                let _ = tx.send(shadow.to_string());
             }
         });
     }
