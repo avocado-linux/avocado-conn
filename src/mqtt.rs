@@ -148,7 +148,9 @@ pub async fn connect_and_run(
         info!(root_version = v, "read root.json version from avocadoctl");
     }
     // Query active runtime from avocadoctl (overrides config if available)
-    let (runtime, pending_runtime) = match varlink_get_runtime_state(avocadoctl_socket).await {
+    let listed = varlink_get_runtime_state(avocadoctl_socket).await;
+    outcome.lock().unwrap().note_listing(listed.as_ref());
+    let (runtime, pending_runtime) = match listed {
         Some(RuntimeState { active, pending }) => {
             if let Some(rt) = &active {
                 info!(runtime_name = ?rt.name, runtime_version = ?rt.version, "read active runtime from avocadoctl");
@@ -552,7 +554,13 @@ async fn handle_server_message(
                             if let Some(rt) = new_state.as_ref().and_then(|st| st.active.as_ref()) {
                                 info!(runtime_name = ?rt.name, runtime_version = ?rt.version, "re-read active runtime after update");
                             }
-                            let trial = refresh_trial(&outcome, &bin).await;
+                            let trial = after_update(
+                                &outcome,
+                                &bin,
+                                reply.reboot_required,
+                                new_state.as_ref(),
+                            )
+                            .await;
                             let shadow = build_shadow(
                                 rat.load(Ordering::Relaxed),
                                 keepalive,
@@ -1002,6 +1010,8 @@ impl OutcomeWatch {
 pub struct OutcomeState {
     watch: OutcomeWatch,
     pub(crate) trial: Option<Trial>,
+    /// A runtime waits for a reboot, as of the last listing or update reply.
+    reboot_pending: bool,
 }
 
 /// What a check adds to what was already published.
@@ -1029,6 +1039,14 @@ impl OutcomeState {
             event: seen.event,
         }
     }
+
+    /// Note whether a listing names a runtime that waits for a reboot. An
+    /// unreadable listing proves nothing, so it changes nothing.
+    pub fn note_listing(&mut self, listed: Option<&RuntimeState>) {
+        if let Some(listed) = listed {
+            self.reboot_pending = listed.pending.is_some();
+        }
+    }
 }
 
 /// The state shared by the connection, the rat probe, the update task and the
@@ -1039,6 +1057,33 @@ pub type SharedOutcome = Arc<Mutex<OutcomeState>>;
 /// The trial in the cached state, for a shadow that must not run avocadoctl.
 pub fn cached_trial(state: &SharedOutcome) -> Option<Trial> {
     state.lock().unwrap().trial.clone()
+}
+
+/// True while a runtime waits for a reboot or is in its health trial, so
+/// other traffic can give way to the update. Only locks, so it is cheap to
+/// call often. It does not cover the apply itself, or an update applied
+/// without conn since the last connection.
+#[cfg_attr(not(test), expect(dead_code, reason = "for the add-on sockets code"))]
+pub fn update_hold(state: &SharedOutcome) -> bool {
+    let state = state.lock().unwrap();
+    state.reboot_pending || state.trial.is_some()
+}
+
+/// Bring `state` up to date after conn applied an update, and return the
+/// trial for the shadow. The reply's `reboot_required` counts even when the
+/// listing could not be read.
+async fn after_update(
+    state: &SharedOutcome,
+    bin: &str,
+    reboot_required: bool,
+    listed: Option<&RuntimeState>,
+) -> Option<Trial> {
+    {
+        let mut state = state.lock().unwrap();
+        state.note_listing(listed);
+        state.reboot_pending |= reboot_required;
+    }
+    refresh_trial(state, bin).await
 }
 
 /// Read avocadoctl's update status and report what is new since the last
@@ -2238,6 +2283,69 @@ mod tests {
             None,
             "already published"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn listed(pending: bool) -> RuntimeState {
+        RuntimeState {
+            active: Some(rt("R1", "app", "1.0.0")),
+            pending: pending.then(|| rt("R2", "app", "2.0.0")),
+        }
+    }
+
+    const NO_AVOCADOCTL: &str = "/nonexistent/update-hold/avocadoctl";
+
+    #[test]
+    fn update_hold_is_off_without_a_trial_or_a_pending_reboot() {
+        assert!(!update_hold(&SharedOutcome::default()));
+    }
+
+    #[test]
+    fn update_hold_is_on_during_a_trial() {
+        assert!(update_hold(&shared_with(Some(trial("R2", "u-3")))));
+    }
+
+    #[test]
+    fn update_hold_follows_the_pending_runtime_in_a_listing() {
+        let state = SharedOutcome::default();
+        state.lock().unwrap().note_listing(Some(&listed(true)));
+        assert!(update_hold(&state));
+        // An unreadable listing proves nothing.
+        state.lock().unwrap().note_listing(None);
+        assert!(update_hold(&state));
+        state.lock().unwrap().note_listing(Some(&listed(false)));
+        assert!(!update_hold(&state));
+    }
+
+    #[tokio::test]
+    async fn update_hold_is_on_after_an_update_that_needs_a_reboot() {
+        // Neither the listing nor the status can be read; the reply says enough.
+        let state = SharedOutcome::default();
+        after_update(&state, NO_AVOCADOCTL, true, None).await;
+        assert!(update_hold(&state));
+    }
+
+    #[tokio::test]
+    async fn update_hold_is_on_after_an_update_that_left_a_runtime_pending() {
+        let state = SharedOutcome::default();
+        after_update(&state, NO_AVOCADOCTL, false, Some(&listed(true))).await;
+        assert!(update_hold(&state));
+    }
+
+    #[tokio::test]
+    async fn update_hold_stays_off_after_an_update_that_is_already_active() {
+        let state = SharedOutcome::default();
+        after_update(&state, NO_AVOCADOCTL, false, Some(&listed(false))).await;
+        assert!(!update_hold(&state));
+    }
+
+    #[tokio::test]
+    async fn after_an_update_the_trial_is_read_again() {
+        let _guard = STUB_LOCK.lock().await;
+        let (dir, bin) = stub_avocadoctl("after", TRIAL_STATUS);
+        let state = shared_with(None);
+        let seen = after_update(&state, bin.to_str().unwrap(), false, None).await;
+        assert_eq!(seen, Some(trial("R2", "u-3")));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
