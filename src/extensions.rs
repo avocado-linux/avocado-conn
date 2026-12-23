@@ -1,5 +1,5 @@
 //! Extension sockets: one Unix socket for each extension in
-//! `/run/avocado/extensions`.
+//! `/run/avocado/extension-sockets`.
 //!
 //! An extension (for example `observability`) listens on `<dir>/<key>.sock`.
 //! conn scans the directory at start and every `SCAN`, connects to each
@@ -28,7 +28,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tracing::{debug, info, warn};
 
 /// Directory that extensions put their sockets in.
-pub const DIR: &str = "/run/avocado/extensions";
+pub const DIR: &str = "/run/avocado/extension-sockets";
 /// avocadoctl's OS update marker. It exists from the OS update apply until
 /// the new OS commits or rolls back, so it covers both "pending reboot" and
 /// "in trial". avocadoctl keeps it at `$AVOCADO_BASE_DIR/pending-update.json`
@@ -777,8 +777,10 @@ mod tests {
         assert!(keys.borrow_and_update().is_empty());
         let _obs = tokio::net::UnixListener::bind(f.dir.join("observability.sock")).unwrap();
         let _log = tokio::net::UnixListener::bind(f.dir.join("logging.sock")).unwrap();
-        // Not sockets, or not valid keys: not listed.
+        // Files, directories and invalid keys: not listed.
         std::fs::write(f.dir.join("notes.sock"), "").unwrap();
+        std::fs::create_dir(f.dir.join("debug.sock")).unwrap();
+        std::fs::create_dir(f.dir.join("avocado-ext-connect-0.4.0")).unwrap();
         let _bad = tokio::net::UnixListener::bind(f.dir.join("Bad.sock")).unwrap();
         while keys.borrow_and_update().len() != 2 {
             tokio::time::timeout(Duration::from_secs(5), keys.changed())

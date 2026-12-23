@@ -15,8 +15,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
   `/usr/lib/os-release`). Images without that line send no `target`. See
   `docs/device-shadow.md`.
 - Extension sockets: conn connects to each socket in
-  `/run/avocado/extensions/` (scanned at start and every 5 s). It sends
-  `<key>.` commands, matching `data_ack` messages and `conn_state` to the
+  `/run/avocado/extension-sockets/` (scanned at start and every 5 s). It
+  sends `<key>.` commands, matching `data_ack` messages and `conn_state` to the
   extension, publishes the extension's control events on `event/<id>`, and
   publishes its data frames unchanged on `data/<id>/<key>`. Data has its own
   queue (4 MiB for each extension), goes after conn's own messages, never
