@@ -736,9 +736,12 @@ async fn handle_server_message(
             if extensions.route(&msg) {
                 return vec![];
             }
-            if let Some(tx) = local_handler
-                && tx.try_send(msg.to_string()).is_err()
-            {
+            let Some(tx) = local_handler else {
+                // No one else can answer: fail an extension command now so
+                // Connect does not wait for it to expire.
+                return crate::extensions::unavailable(&msg).into_iter().collect();
+            };
+            if tx.try_send(msg.to_string()).is_err() {
                 warn!(ty, "local handler queue full or closed, message dropped");
             }
             vec![]
@@ -1080,6 +1083,36 @@ mod tests {
             extensions,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn an_extension_command_without_a_socket_or_handler_fails_at_once() {
+        let msg = r#"{"type":"command","id":"c1","command":"logging.boots"}"#;
+        let replies = handle(msg, None).await;
+        assert_eq!(replies.len(), 1);
+        let reply: serde_json::Value = serde_json::from_str(&replies[0]).unwrap();
+        assert_eq!(reply["type"], "command_result");
+        assert_eq!(reply["id"], "c1");
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["error"], "extension_unavailable");
+        // With a local handler, the command goes to it as before.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        assert!(handle(msg, Some(&tx)).await.is_empty());
+        assert!(rx.try_recv().is_ok());
+        // Other messages without a handler are still ignored.
+        assert!(
+            handle(
+                r#"{"type":"command","id":"c2","command":"provision"}"#,
+                None
+            )
+            .await
+            .is_empty()
+        );
+        assert!(
+            handle(r#"{"type":"data_ack","extension":"logging"}"#, None)
+                .await
+                .is_empty()
+        );
     }
 
     #[tokio::test]

@@ -68,6 +68,19 @@ conn sends the server message unchanged, as compact JSON.
 A message for an extension without a socket goes to `[local_handler]`, as
 before. This includes commands with no extension prefix.
 
+If `[local_handler]` is not configured, conn answers a command for an
+extension without a socket at once. It publishes this result on
+`event/<id>`:
+
+```json
+{"type":"command_result","id":"<command id>","ok":false,"error":"extension_unavailable"}
+```
+
+This result tells Connect that the extension is not installed or not
+running. Connect then does not wait for the command to expire. A socket
+that is in the directory but not accepting connections is different: conn
+holds the messages for it (see the next paragraph).
+
 While the extension is not connected, conn holds at most 64 messages for it.
 If more messages come, conn drops the oldest one. Delivery is at most once.
 

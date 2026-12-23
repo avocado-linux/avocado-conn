@@ -23,6 +23,10 @@ and the project uses [Semantic Versioning](https://semver.org/).
   ends the MQTT session, and is dropped while an update is in progress
   (control frames continue). No config needed. With no sockets, nothing
   changes. See `docs/extension-sockets.md`.
+- Without `[local_handler]`, a `<key>.` command for an extension with no
+  socket gets `command_result` with `"ok":false` and
+  `"error":"extension_unavailable"` at once, so Connect does not wait for
+  it to expire. With `[local_handler]` configured, nothing changes.
 
 ## [0.3.0] - 2026-11-16
 
