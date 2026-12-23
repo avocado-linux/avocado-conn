@@ -43,6 +43,8 @@ fn is_retryable(error: &str) -> bool {
 struct UpdateGate {
     in_flight: AtomicBool,
     requested: AtomicBool,
+    /// The slot holder is between attempts, so nothing is being applied.
+    waiting: AtomicBool,
     wake: Notify,
 }
 
@@ -51,8 +53,16 @@ impl UpdateGate {
         Self {
             in_flight: AtomicBool::new(false),
             requested: AtomicBool::new(false),
+            waiting: AtomicBool::new(false),
             wake: Notify::const_new(),
         }
+    }
+
+    /// The slot is taken and its holder is not sitting out a retry delay.
+    /// This still covers the time between a successful reply and the pass
+    /// recording what it left behind.
+    fn applying(&self) -> bool {
+        self.in_flight.load(Ordering::SeqCst) && !self.waiting.load(Ordering::SeqCst)
     }
 
     /// Run `attempt` until it succeeds, is refused, or the delays run out.
@@ -75,9 +85,14 @@ impl UpdateGate {
             if let Err(e) = &result {
                 warn!("runtime update failed, will retry: {e}");
             }
-            tokio::select! {
-                _ = tokio::time::sleep(delay) => {}
-                _ = self.nudged() => return None,
+            self.waiting.store(true, Ordering::SeqCst);
+            let nudged = tokio::select! {
+                _ = tokio::time::sleep(delay) => false,
+                _ = self.nudged() => true,
+            };
+            self.waiting.store(false, Ordering::SeqCst);
+            if nudged {
+                return None;
             }
         }
     }
@@ -138,6 +153,13 @@ impl Drop for UpdateSlot {
     fn drop(&mut self) {
         self.0.in_flight.store(false, Ordering::SeqCst);
     }
+}
+
+/// True while conn is applying a runtime update. False during the wait before
+/// a retry, when nothing is being downloaded or written.
+#[expect(dead_code, reason = "for the add-on sockets code")]
+pub(crate) fn update_applying() -> bool {
+    UPDATES.applying()
 }
 
 /// Shared map from tunnel_id to (expiry_unix_secs, tunnel_prn).
@@ -1123,8 +1145,9 @@ pub fn cached_trial(state: &SharedOutcome) -> Option<Trial> {
 
 /// True while a runtime waits for a reboot or is in its health trial, so
 /// other traffic can give way to the update. Only locks, so it is cheap to
-/// call often. It does not cover the apply itself, or an update applied
-/// without conn since the last connection.
+/// call often. It does not cover the apply itself, which is
+/// `update_applying()`, or an update applied without conn since the last
+/// connection.
 #[cfg_attr(not(test), expect(dead_code, reason = "for the add-on sockets code"))]
 pub fn update_hold(state: &SharedOutcome) -> bool {
     let state = state.lock().unwrap();
@@ -1591,6 +1614,67 @@ mod tests {
             }
         );
         assert!(result.is_none());
+        assert_eq!(started.elapsed().as_secs(), 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_retry_wait_is_not_applying_but_keeps_the_slot() {
+        let gate = gate();
+        let slot = gate.nudge().unwrap();
+        let attempts = &std::cell::Cell::new(0);
+        tokio::join!(
+            gate.drain(slot, || async move {
+                gate.with_retry(|| {
+                    attempts.set(attempts.get() + 1);
+                    let first = attempts.get() == 1;
+                    async move {
+                        assert!(gate.applying(), "an attempt is applying");
+                        if first {
+                            anyhow::bail!("Failed to fetch u: x");
+                        }
+                        Ok(())
+                    }
+                })
+                .await;
+                assert!(gate.applying(), "the pass still records the result");
+            }),
+            async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                assert!(!gate.applying(), "the wait is not applying");
+                assert!(gate.claim().is_none(), "the slot stays taken");
+            }
+        );
+        assert_eq!(attempts.get(), 2);
+        assert!(!gate.applying(), "nothing runs after the drain");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_update_arriving_in_the_wait_is_applying_at_once() {
+        let gate = gate();
+        let slot = gate.nudge().unwrap();
+        let attempts = &std::cell::Cell::new(0);
+        let started = tokio::time::Instant::now();
+        tokio::join!(
+            gate.drain(slot, || async move {
+                gate.with_retry(|| {
+                    attempts.set(attempts.get() + 1);
+                    let first = attempts.get() == 1;
+                    async move {
+                        assert!(gate.applying(), "attempt {}", attempts.get());
+                        if first {
+                            anyhow::bail!("Failed to fetch u: x");
+                        }
+                        Ok(())
+                    }
+                })
+                .await;
+            }),
+            async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                assert!(gate.nudge().is_none(), "no second update beside the first");
+            }
+        );
+        assert_eq!(attempts.get(), 2);
         assert_eq!(started.elapsed().as_secs(), 5);
     }
 
