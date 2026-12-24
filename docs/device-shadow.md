@@ -14,8 +14,8 @@ a runtime update, and when the availability of `rat` changes.
 | 2 | `tunnels` | bool | True when `rat` is available, so the device can open tunnels. |
 | 3 | `keepalive_secs` | int | The MQTT keepalive interval. |
 | 4 | `target` | string | The Avocado target of the device. The field is not there on older images. |
-| 5 | `runtime_id`, `runtime_name`, `runtime_version` | string | The active runtime, from avocadoctl or the `[runtime]` config. |
-| 6 | `root_version` | int | The version of the TUF `root.json`, from avocadoctl. |
+| 5 | `runtime_id`, `runtime_name`, `runtime_version` | string or null | The active runtime, from avocadoctl or the `[runtime]` config. A value that the source does not give is `null`. If neither avocadoctl nor the config gives a runtime, the three fields are not there. |
+| 6 | `root_version` | int | The version of the TUF `root.json`, from avocadoctl. The field is not there when avocadoctl does not give it. |
 
 ## Target
 
