@@ -86,8 +86,8 @@ pub struct Extensions {
     connected: watch::Sender<bool>,
     keys: watch::Receiver<Vec<String>>,
     data: mpsc::Receiver<Frame>,
-    /// Data frames dropped for an update, logged by the pump.
-    #[cfg_attr(not(test), allow(dead_code))]
+    marker: PathBuf,
+    /// Data frames dropped for an update.
     dropped: Arc<AtomicU64>,
 }
 
@@ -123,7 +123,7 @@ impl Extensions {
             state,
             events,
             frames: frames_tx,
-            marker,
+            marker: marker.clone(),
             dropped: dropped.clone(),
         };
         let (keys_tx, keys) = watch::channel(Vec::new());
@@ -133,6 +133,7 @@ impl Extensions {
             connected,
             keys,
             data,
+            marker,
             dropped,
         }
     }
@@ -177,8 +178,16 @@ impl Extensions {
     }
 
     /// The next data frame to publish. Pending forever when there is none.
+    /// The update check runs again here, just before the publish, because a
+    /// frame can wait in the queue after the pump checked it.
     pub async fn next_data(&mut self) -> Option<Frame> {
-        self.data.recv().await
+        loop {
+            let frame = self.data.recv().await?;
+            if !update_in_progress(&self.marker) {
+                return Some(frame);
+            }
+            drop_for_update(&frame.extension, &self.dropped);
+        }
     }
 
     #[cfg(test)]
@@ -396,6 +405,16 @@ async fn write_control(wr: &mut OwnedWriteHalf, msg: &str) -> bool {
     )
 }
 
+/// Aborts the task when dropped, so a cancelled connection task also stops
+/// its reader.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Read and discard `len` bytes. False when the stream ends first.
 async fn skip(rd: &mut OwnedReadHalf, len: usize) -> bool {
     let mut rest = rd.take(len as u64);
@@ -490,12 +509,12 @@ async fn run(
                 info!(extension, held = held.len(), "extension connected");
                 backoff = Duration::from_secs(1);
                 let (rd, mut wr) = stream.into_split();
-                let mut reader = tokio::spawn(read_frames(
+                let mut reader = AbortOnDrop(tokio::spawn(read_frames(
                     extension.clone(),
                     rd,
                     budget.clone(),
                     ctx.clone(),
-                ));
+                )));
                 let state = *ctx.state.borrow_and_update();
                 let mut ok = write_control(&mut wr, &conn_state(state, &ctx.device_id)).await;
                 while ok && let Some(m) = held.pop_front() {
@@ -506,10 +525,9 @@ async fn run(
                 }
                 while ok {
                     tokio::select! {
-                        _ = &mut reader => break,
+                        _ = &mut reader.0 => break,
                         changed = ctx.state.changed() => {
                             if changed.is_err() {
-                                reader.abort();
                                 return;
                             }
                             let state = *ctx.state.borrow_and_update();
@@ -517,7 +535,6 @@ async fn run(
                         }
                         msg = inbound.recv() => {
                             let Some(m) = msg else {
-                                reader.abort();
                                 return;
                             };
                             if !write_control(&mut wr, &m).await {
@@ -528,7 +545,7 @@ async fn run(
                         }
                     }
                 }
-                reader.abort();
+                drop(reader);
                 warn!(extension, "extension disconnected");
             }
             Err(e) => warn!(extension, "extension unreachable: {e}"),
@@ -845,6 +862,50 @@ mod tests {
         send(&mut s, 2, b"after").await;
         assert_eq!(data(&mut f.extensions).await.payload, b"after");
         assert_eq!(f.extensions.dropped_for_update(), 1);
+    }
+
+    #[tokio::test]
+    async fn queued_data_is_dropped_when_an_update_starts() {
+        let mut f = fake("queued");
+        let listener = tokio::net::UnixListener::bind(f.dir.join("logging.sock")).unwrap();
+        let (mut s, _) = listener.accept().await.unwrap();
+        recv(&mut s).await;
+        // With no update, both frames pass the checks in the reader and the
+        // pump: one waits in the data queue, one in the pump's send.
+        send(&mut s, 2, b"one").await;
+        send(&mut s, 2, b"two").await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(f.extensions.dropped_for_update(), 0);
+        std::fs::write(&f.marker, "{}").unwrap();
+        let next = tokio::time::timeout(Duration::from_millis(100), f.extensions.next_data()).await;
+        assert!(next.is_err(), "no queued data once the update started");
+        assert_eq!(f.extensions.dropped_for_update(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_removed_socket_stops_its_reader() {
+        let mut f = fake("rm");
+        let path = f.dir.join("logging.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let (mut s, _) = listener.accept().await.unwrap();
+        recv(&mut s).await;
+        std::fs::remove_file(&path).unwrap();
+        let cmd = json!({"type":"command","command":"logging.boots"});
+        let mut removed = false;
+        for _ in 0..100 {
+            if !f.extensions.route(&cmd) {
+                removed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(removed, "route not removed");
+        // The extension still has the old connection open. conn no longer
+        // reads it, so the write can fail.
+        let _ = s.write_all(&[2, 0, 0, 0, 5]).await;
+        let _ = s.write_all(b"stale").await;
+        let next = tokio::time::timeout(Duration::from_millis(200), f.extensions.next_data()).await;
+        assert!(next.is_err(), "no data from a removed extension");
     }
 
     #[tokio::test]
