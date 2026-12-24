@@ -8,6 +8,13 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- The shadow has `"target"`: the device's Avocado target from
+  `AVOCADO_TARGET` in os-release (`/etc/os-release`, else
+  `/usr/lib/os-release`). Images without that line send no `target`. See
+  `docs/device-shadow.md`.
+
 ## [0.3.0] - 2026-11-16
 
 ### Added
