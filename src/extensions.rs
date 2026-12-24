@@ -11,7 +11,7 @@
 //! extension to conn only), published unchanged on `data/<id>/<key>`.
 //!
 //! Control events share the local handler's event queue. Data has its own
-//! queue, bounded by bytes for each extension. While an OS or runtime update
+//! queue, bounded for each extension by bytes plus a fixed cost per frame. While an OS or runtime update
 //! is in progress, conn drops data frames (the extension sends them again
 //! after its `data_ack` timeout), so extension data never competes with an
 //! update. Control frames keep flowing.
@@ -38,9 +38,19 @@ pub const DIR: &str = "/run/avocado/extension-sockets";
 pub const UPDATE_MARKER: &str = "/var/lib/avocado/pending-update.json";
 /// How often the directory is scanned for added and removed sockets.
 const SCAN: Duration = Duration::from_secs(5);
-/// Data bytes queued for each extension. When full, conn stops reading that
-/// extension's socket until frames are published.
+/// Data budget for each extension: payload bytes plus `FRAME_COST` for each
+/// queued frame. When full, conn stops reading that extension's socket until
+/// frames are published.
 pub const DATA_BYTES: usize = 4 << 20;
+/// Budget charged for each data frame in addition to its payload. It covers
+/// the frame's metadata and key, so small frames cannot queue without limit.
+const FRAME_COST: usize = 256;
+/// How often a reader that waits for budget checks for an update.
+const UPDATE_POLL: Duration = if cfg!(test) {
+    Duration::from_millis(20)
+} else {
+    Duration::from_secs(1)
+};
 /// Largest frame accepted from an extension: the MQTT packet ceiling minus room
 /// for the topic and fixed header, so every accepted frame can be published.
 /// Larger frames are read and discarded, and the stream continues.
@@ -415,6 +425,28 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// Wait for `cost` of the data budget. `Ok(None)` when an update starts
+/// first, so the reader can drop the frame and read the control frames after
+/// it while queued data still holds the budget.
+async fn reserve(
+    budget: &Arc<Semaphore>,
+    cost: u32,
+    marker: &Path,
+) -> Result<Option<OwnedSemaphorePermit>, tokio::sync::AcquireError> {
+    let acquire = budget.clone().acquire_many_owned(cost);
+    tokio::pin!(acquire);
+    loop {
+        tokio::select! {
+            permit = &mut acquire => return permit.map(Some),
+            _ = tokio::time::sleep(UPDATE_POLL) => {
+                if update_in_progress(marker) {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+}
+
 /// Read and discard `len` bytes. False when the stream ends first.
 async fn skip(rd: &mut OwnedReadHalf, len: usize) -> bool {
     let mut rest = rd.take(len as u64);
@@ -426,7 +458,8 @@ async fn skip(rd: &mut OwnedReadHalf, len: usize) -> bool {
 
 /// Read frames from an extension until EOF. Control events go to `ctx.events`
 /// and data frames to `ctx.frames`. While an update is in progress, data
-/// frames are dropped. Reading stops while the extension's data budget is full.
+/// frames are dropped. Reading stops while the extension's data budget is
+/// full, until frames are published or an update starts.
 async fn read_frames(extension: String, mut rd: OwnedReadHalf, budget: Arc<Semaphore>, ctx: Ctx) {
     loop {
         let mut head = [0u8; 5];
@@ -457,8 +490,15 @@ async fn read_frames(extension: String, mut rd: OwnedReadHalf, budget: Arc<Semap
         }
         // Take the budget first, so a full queue leaves bytes in the socket.
         let permit = if kind == KIND_DATA {
-            match budget.clone().acquire_many_owned(len as u32).await {
-                Ok(p) => Some(p),
+            match reserve(&budget, (len + FRAME_COST) as u32, &ctx.marker).await {
+                Ok(Some(p)) => Some(p),
+                Ok(None) => {
+                    drop_for_update(&extension, &ctx.dropped);
+                    if !skip(&mut rd, len).await {
+                        return;
+                    }
+                    continue;
+                }
                 Err(_) => return,
             }
         } else {
@@ -931,5 +971,51 @@ mod tests {
             assert_eq!(frame.payload[0], i as u8);
         }
         writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn small_data_frames_are_charged_a_cost_per_frame() {
+        let f = fake("small");
+        let listener = tokio::net::UnixListener::bind(f.dir.join("logging.sock")).unwrap();
+        let (mut s, _) = listener.accept().await.unwrap();
+        recv(&mut s).await;
+        // Far fewer payload bytes than DATA_BYTES, but more frames than the
+        // budget allows when each frame also costs FRAME_COST.
+        let n = 2 * DATA_BYTES / FRAME_COST;
+        let mut buf = Vec::with_capacity(n * 6);
+        for _ in 0..n {
+            buf.extend_from_slice(&[2, 0, 0, 0, 1, b'x']);
+        }
+        let writer = tokio::spawn(async move { s.write_all(&buf).await });
+        let done = tokio::time::timeout(Duration::from_secs(2), writer).await;
+        assert!(done.is_err(), "conn must stop reading at the frame budget");
+    }
+
+    #[tokio::test]
+    async fn control_flows_when_an_update_starts_with_the_data_budget_full() {
+        let mut f = fake("fullupd");
+        let listener = tokio::net::UnixListener::bind(f.dir.join("logging.sock")).unwrap();
+        let (mut s, _) = listener.accept().await.unwrap();
+        recv(&mut s).await;
+        // Nothing takes data (MQTT down): the reader waits for budget.
+        let n = DATA_BYTES / MAX_FRAME + 3;
+        let writer = tokio::spawn(async move {
+            for _ in 0..n {
+                send(&mut s, 2, &vec![0u8; MAX_FRAME]).await;
+            }
+            send(&mut s, 1, br#"{"type":"logging.state"}"#).await;
+            s
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(f.events.try_recv().is_err());
+        std::fs::write(&f.marker, "{}").unwrap();
+        let ev = tokio::time::timeout(Duration::from_secs(5), f.events.recv())
+            .await
+            .expect("control frame read during the update");
+        assert_eq!(ev.unwrap(), r#"{"type":"logging.state"}"#);
+        assert!(f.extensions.dropped_for_update() >= 1);
+        let _s = writer.await.unwrap();
+        let next = tokio::time::timeout(Duration::from_millis(100), f.extensions.next_data()).await;
+        assert!(next.is_err(), "no queued data during the update");
     }
 }
