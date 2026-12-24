@@ -35,7 +35,13 @@ RuntimeDirectory=avocado/extension-sockets
 RuntimeDirectoryPreserve=yes
 ```
 
-Only root can write to `/run`, so only a root process can add a socket.
+Extension services must run as root. With `User=`, systemd gives that user
+the shared `extension-sockets` directory, and the user can then replace the
+socket of another extension. Thus conn checks the peer credentials
+(`SO_PEERCRED`) after it connects. conn accepts the socket only when the
+listening process runs as root (or as the same user as conn, for tests).
+For any other user, conn closes the connection, writes a warning to the
+log, and tries again with the backoff.
 
 ## Extensions in the device shadow
 
@@ -67,9 +73,10 @@ u8 kind | u32 BE len | payload
 | 1 | `1` | Control: one JSON object | Both |
 | 2 | `2` | Data: an opaque frame | Extension to conn |
 
-The largest payload is the MQTT packet limit (1 MiB) minus 1 KiB. conn reads
-and discards a frame that is larger, or a frame with an unknown kind. Then
-it reads the next frame. conn ignores a data frame with a length of 0.
+The largest payload is 256 KiB (262144 bytes), the same limit as the
+extension SDK. conn reads and discards a frame that is larger, or a frame
+with an unknown kind. Then it reads the next frame. conn ignores a data
+frame with a length of 0.
 
 ## Messages from conn to the extension
 
@@ -105,11 +112,22 @@ holds the messages for it (see the next paragraph).
 While the extension is not connected, conn holds at most 64 messages for it.
 If more messages come, conn drops the oldest one. Delivery is at most once.
 
+conn publishes `extension_unavailable` (the result above) for each command
+that it drops before the extension answers it:
+
+1. The queue for the extension (256 messages) is full.
+2. conn drops the oldest held command.
+3. The socket file is removed. This includes the commands that conn holds
+   or queues, and the commands that the extension got but did not answer.
+
 ## Messages from the extension to conn
 
 ### Control (kind 1)
 
-conn publishes the object unchanged on `event/<id>` at QoS 1.
+conn publishes the object on `event/<id>` at QoS 1, as compact JSON. conn
+publishes the object that it checked, not the bytes that the extension
+sent. Thus the order of the keys can change. If the object has a key two
+times, conn keeps the last value.
 
 The object must have a string `type`. conn accepts only these types:
 
@@ -122,6 +140,14 @@ The object must have a string `type`. conn accepts only these types:
 conn drops all other types. This includes the types that conn publishes
 itself: `shadow`, `update_result`, `tunnel_*` and `presence`.
 
+A `command_*` event must have the `id` of a command that conn sent to this
+extension. conn drops a reply for a command that it sent to a different
+extension, or that it did not send. After the `command_result`, the command
+is closed, and conn drops more replies for it. conn keeps the ids of 256
+open commands for each extension. It forgets the oldest beyond that. conn
+keeps the ids in memory only: after conn restarts, it drops the replies for
+commands from before the restart.
+
 Control events use the same queue as `[local_handler]` events (64 events).
 When this queue is full, conn stops reading the socket.
 
@@ -132,12 +158,23 @@ does not read or change the payload.
 
 Data has its own queue, separate from the events of conn:
 
-1. Each extension can have at most 4 MiB of data in the queue. When the
-   queue is full, conn stops reading the socket of that extension.
+1. Each extension can have at most 4 MiB of data in conn (payload bytes
+   plus 256 bytes for each frame). A frame counts from the socket read until
+   the broker sends the PUBACK for it, or until the MQTT session ends. When
+   the budget is full, conn stops reading the socket of that extension.
 2. conn publishes data only when its own outbox and the event queue are
    empty.
-3. If a data publish fails, conn drops the frame. The MQTT session
-   continues. The extension sends the frame again when it gets no `data_ack`.
+3. The data window limits the data that the broker did not acknowledge, for
+   all extensions together: 288 KiB, with 32 KiB of it charged for each
+   frame. Thus it holds one frame of the largest size, or up to 9 small
+   frames. Control messages (shadow, `tunnel_ack`, command results) wait
+   behind at most this much data.
+4. conn never waits to publish data. If the MQTT request queue is full,
+   conn drops the frame. The MQTT session continues. The extension sends
+   the frame again when it gets no `data_ack`.
+5. The MQTT client gives each packet 5 s to go into the socket. Thus a link
+   must take one full data window (288 KiB) in 5 s, about 60 KiB/s
+   (480 kbit/s). On a slower link, keep the frames smaller.
 
 ## Updates
 
@@ -153,6 +190,8 @@ progress in these cases:
    health trial.
 
 conn also drops data frames that were in its queue when the update started.
+The data in the data window (at most 288 KiB) was already given to the MQTT
+client, and it still goes out.
 conn counts the dropped frames and writes the total to the log when the
 update ends. The extension gets no `data_ack` for a dropped frame. Thus it
 sends the frame again after its `data_ack` timeout (60 s).
