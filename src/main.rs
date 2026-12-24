@@ -11,6 +11,7 @@ mod extensions;
 mod local_handler;
 mod mqtt;
 mod os_release;
+mod publish;
 
 use config::AgentConfig;
 

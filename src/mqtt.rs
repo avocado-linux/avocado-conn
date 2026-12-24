@@ -200,6 +200,7 @@ pub async fn connect_and_run(
     }
 
     let (client, mut eventloop) = AsyncClient::new(options, 64);
+    let (client, mut acks) = crate::publish::Publisher::new(client);
 
     // Poll the eventloop in a background task: rumqttc requires continuous polling
     // to process both outgoing publishes and incoming packets.
@@ -212,6 +213,9 @@ pub async fn connect_and_run(
     let el_task = tokio::spawn(async move {
         loop {
             let result = eventloop.poll().await;
+            if let Ok(event) = &result {
+                acks.on_event(event);
+            }
             let is_err = result.is_err();
             // Forward only what the loop acts on. Forwarding every publish's
             // Outgoing/PubAck events let a burst fill evt_tx while the loop
@@ -231,6 +235,9 @@ pub async fn connect_and_run(
     info!(host = %cfg.host, port = cfg.port, tls = use_tls, client_id = %cfg.client_id, "connecting to MQTT...");
 
     let mut pending: HashMap<String, TunnelPrep> = HashMap::new();
+    // An extension data frame that waits for room in the data window.
+    let mut data: Option<crate::extensions::Frame> = None;
+    let window = client.window();
 
     loop {
         tokio::select! {
@@ -245,7 +252,7 @@ pub async fn connect_and_run(
                         client.subscribe(&cmd_topic, QoS::AtLeastOnce).await?;
                         // Publish online presence.
                         client
-                            .publish(&presence_topic, QoS::AtMostOnce, false, [0x01u8])
+                            .publish(&presence_topic, QoS::AtMostOnce, [0x01u8])
                             .await?;
                         // Send device shadow: capabilities + config + runtime + tuf reported on every connect.
                         let mut shadow = serde_json::json!({
@@ -264,7 +271,7 @@ pub async fn connect_and_run(
                         }
                         crate::os_release::add_target(&mut shadow);
                         client
-                            .publish(&event_topic, QoS::AtLeastOnce, false, shadow.to_string())
+                            .publish(&event_topic, QoS::AtLeastOnce, shadow.to_string())
                             .await?;
                         extensions.set_connected(true);
                         info!(topic = %cmd_topic, "MQTT subscribed");
@@ -297,7 +304,7 @@ pub async fn connect_and_run(
                         .await;
                         for reply in replies {
                             if let Err(e) = client
-                                .publish(&event_topic, QoS::AtLeastOnce, false, reply)
+                                .publish(&event_topic, QoS::AtLeastOnce, reply)
                                 .await
                             {
                                 error!("failed to publish reply: {e}");
@@ -319,7 +326,7 @@ pub async fn connect_and_run(
             }
             Some(event) = handler_events.recv() => {
                 if let Err(e) = client
-                    .publish(&event_topic, QoS::AtLeastOnce, false, event)
+                    .publish(&event_topic, QoS::AtLeastOnce, event)
                     .await
                 {
                     error!("failed to publish local handler event: {e}");
@@ -329,7 +336,7 @@ pub async fn connect_and_run(
             }
             Some(queued) = outbox.recv() => {
                 if let Err(e) = client
-                    .publish(&event_topic, QoS::AtLeastOnce, false, queued)
+                    .publish(&event_topic, QoS::AtLeastOnce, queued)
                     .await
                 {
                     error!("failed to publish outbox message: {e}");
@@ -338,15 +345,27 @@ pub async fn connect_and_run(
                 }
             }
             // Extension data goes last: only when conn's own queues are empty.
-            // A failed publish drops the frame (the extension sends it again
-            // after its ack timeout) and never ends the session.
-            Some(frame) = extensions.next_data(), if outbox.is_empty() && handler_events.is_empty() => {
+            // A frame is published only when it fits in the data window, and
+            // its permits stay held until its PUBACK. The publish never
+            // waits: when rumqttc's queue is full, the frame is dropped (the
+            // extension sends it again after its ack timeout). Data never
+            // ends the session.
+            Some(frame) = extensions.next_data(), if data.is_none() && outbox.is_empty() && handler_events.is_empty() => {
+                data = Some(frame);
+            }
+            permit = window.clone().acquire_many_owned(
+                data.as_ref().map_or(0, |f| crate::publish::window_cost(f.payload.len()))
+            ), if data.is_some() && outbox.is_empty() && handler_events.is_empty() => {
+                let (Some(frame), Ok(window)) = (data.take(), permit) else {
+                    continue;
+                };
+                if !extensions.still_allowed(&frame) {
+                    continue;
+                }
                 let topic = format!("data/{device_id}/{}", frame.extension);
-                if let Err(e) = client
-                    .publish(&topic, QoS::AtLeastOnce, false, frame.payload)
-                    .await
-                {
-                    warn!(extension = %frame.extension, "extension data publish failed, frame dropped: {e}");
+                let held = crate::publish::Held::new(frame.budget, window);
+                if !client.try_publish_data(&topic, frame.payload, held) {
+                    warn!(extension = %frame.extension, "MQTT request queue full, extension data frame dropped");
                 }
             }
             _ = shutdown.changed() => {
@@ -354,7 +373,7 @@ pub async fn connect_and_run(
                 // Drain tunnel_close notifications queued by shutdown_tunnels.
                 while let Ok(msg) = outbox.try_recv() {
                     if let Err(e) = client
-                        .publish(&event_topic, QoS::AtLeastOnce, false, msg)
+                        .publish(&event_topic, QoS::AtLeastOnce, msg)
                         .await
                     {
                         warn!("failed to flush outbox during shutdown: {e}");
@@ -363,7 +382,7 @@ pub async fn connect_and_run(
                 }
                 // Publish offline presence explicitly (clean disconnect won't trigger LWT).
                 let _ = client
-                    .publish(&presence_topic, QoS::AtMostOnce, false, [0x00u8])
+                    .publish(&presence_topic, QoS::AtMostOnce, [0x00u8])
                     .await;
                 let _ = client.disconnect().await;
                 el_task.abort();
@@ -1398,5 +1417,276 @@ mod tests {
             msg.get("tunnel_prn").is_none(),
             "server does not read tunnel_prn; it must not be the lookup key"
         );
+    }
+
+    // --- A fake broker for the data path ---
+
+    #[derive(Default)]
+    struct Seen {
+        /// Data publishes the broker read.
+        data: usize,
+        /// Event payloads, with the time the broker read them.
+        events: Vec<(std::time::Instant, String)>,
+    }
+
+    struct Broker {
+        port: u16,
+        seen: Arc<Mutex<Seen>>,
+        to_device: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    }
+
+    fn remaining_length(mut n: usize, out: &mut Vec<u8>) {
+        loop {
+            let mut b = (n % 128) as u8;
+            n /= 128;
+            if n > 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if n == 0 {
+                return;
+            }
+        }
+    }
+
+    /// One whole packet at the start of `buf`: (first byte, body, length).
+    fn packet(buf: &[u8]) -> Option<(u8, &[u8], usize)> {
+        let (mut len, mut mult, mut i) = (0usize, 1usize, 1usize);
+        loop {
+            let b = *buf.get(i)?;
+            len += (b & 0x7f) as usize * mult;
+            mult *= 128;
+            i += 1;
+            if b & 0x80 == 0 {
+                break;
+            }
+        }
+        let body = buf.get(i..i + len)?;
+        Some((buf[0], body, i + len))
+    }
+
+    /// A QoS 0 publish from the broker.
+    fn publish0(topic: &str, payload: &str) -> Vec<u8> {
+        let mut out = vec![0x30];
+        remaining_length(2 + topic.len() + payload.len(), &mut out);
+        out.extend_from_slice(&(topic.len() as u16).to_be_bytes());
+        out.extend_from_slice(topic.as_bytes());
+        out.extend_from_slice(payload.as_bytes());
+        out
+    }
+
+    /// A minimal MQTT 3.1.1 broker for one client. It reads at most `rate`
+    /// bytes each second (`None`: no limit). It sends PUBACK for data
+    /// publishes only when `ack_data`. Events always get a PUBACK.
+    async fn fake_broker(rate: Option<usize>, ack_data: bool) -> Broker {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let (to_device, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let tx = to_device.clone();
+        let seen2 = seen.clone();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (mut rd, mut wr) = stream.into_split();
+            tokio::spawn(async move {
+                while let Some(b) = out_rx.recv().await {
+                    if wr.write_all(&b).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            let mut buf = Vec::new();
+            let mut chunk = vec![0u8; 16 << 10];
+            loop {
+                let n = match rd.read(&mut chunk).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => n,
+                };
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(rate) = rate {
+                    tokio::time::sleep(Duration::from_secs_f64(n as f64 / rate as f64)).await;
+                }
+                while let Some((head, body, used)) = packet(&buf) {
+                    match head >> 4 {
+                        1 => drop(tx.send(vec![0x20, 2, 0, 0])),
+                        8 => drop(tx.send(vec![0x90, 3, body[0], body[1], 1])),
+                        12 => drop(tx.send(vec![0xd0, 0])),
+                        3 => {
+                            let qos = (head >> 1) & 3;
+                            let tlen = u16::from_be_bytes([body[0], body[1]]) as usize;
+                            let topic = std::str::from_utf8(&body[2..2 + tlen]).unwrap();
+                            let mut at = 2 + tlen;
+                            let pkid = (qos > 0).then(|| {
+                                at += 2;
+                                [body[at - 2], body[at - 1]]
+                            });
+                            let data = topic.starts_with("data/");
+                            {
+                                let mut seen = seen2.lock().unwrap();
+                                if data {
+                                    seen.data += 1;
+                                } else if topic.starts_with("event/") {
+                                    let text = String::from_utf8_lossy(&body[at..]).into_owned();
+                                    seen.events.push((std::time::Instant::now(), text));
+                                }
+                            }
+                            if let Some([hi, lo]) = pkid
+                                && (ack_data || !data)
+                            {
+                                let _ = tx.send(vec![0x40, 2, hi, lo]);
+                            }
+                        }
+                        _ => {}
+                    }
+                    buf.drain(..used);
+                }
+            }
+        });
+        Broker {
+            port,
+            seen,
+            to_device,
+        }
+    }
+
+    /// Run `connect_and_run` against the broker, with one extension
+    /// (`logging`) in a test socket directory. Returns the session task and
+    /// the extension's listener.
+    fn device(
+        port: u16,
+        tag: &str,
+    ) -> (
+        tokio::task::JoinHandle<Result<()>>,
+        tokio::net::UnixListener,
+        std::path::PathBuf,
+    ) {
+        let dir = std::env::temp_dir().join(format!("conn-broker-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = tokio::net::UnixListener::bind(dir.join("logging.sock")).unwrap();
+        let ext_dir = dir.clone();
+        let task = tokio::spawn(async move {
+            let (events_tx, mut events_rx) =
+                tokio::sync::mpsc::channel(crate::local_handler::EVENTS);
+            let mut extensions =
+                crate::extensions::Extensions::start_for_test(ext_dir, "dev-1", events_tx);
+            let (outbox_tx, mut outbox_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (_shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+            let cfg = MqttConfig {
+                host: "127.0.0.1".into(),
+                port,
+                username: "dev-1".into(),
+                password: "x".into(),
+                client_id: "dev-1".into(),
+                tls: Some(false),
+            };
+            connect_and_run(
+                &cfg,
+                30,
+                TunnelConfig::default(),
+                Arc::new(Mutex::new(HashMap::new())),
+                &mut outbox_rx,
+                &mut events_rx,
+                &outbox_tx,
+                &mut shutdown_rx,
+                Arc::new(AtomicBool::new(false)),
+                "",
+                None,
+                None,
+                None,
+                "/nonexistent.sock",
+                None,
+                &mut extensions,
+            )
+            .await
+        });
+        (task, listener, dir)
+    }
+
+    /// The extension sends the largest data frames as fast as conn reads
+    /// them. Returns the count of frames conn took from the socket.
+    fn flood(listener: tokio::net::UnixListener) -> Arc<std::sync::atomic::AtomicUsize> {
+        let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = taken.clone();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let len = crate::extensions::MAX_FRAME;
+            let mut frame = vec![2u8];
+            frame.extend_from_slice(&(len as u32).to_be_bytes());
+            frame.resize(5 + len, 0xab);
+            while s.write_all(&frame).await.is_ok() {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        taken
+    }
+
+    /// Send a command that conn answers at once (no socket for `nosuch`, no
+    /// local handler), and return the time conn's answer reached the broker.
+    async fn round_trip(broker: &Broker, id: &str) -> Duration {
+        let sent = std::time::Instant::now();
+        let cmd = serde_json::json!({"type":"command","id":id,"command":"nosuch.x"});
+        broker
+            .to_device
+            .send(publish0("cmd/dev-1", &cmd.to_string()))
+            .unwrap();
+        for _ in 0..1000 {
+            let found = broker
+                .seen
+                .lock()
+                .unwrap()
+                .events
+                .iter()
+                .find_map(|(at, text)| {
+                    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+                    (v["id"] == id && v["error"] == "extension_unavailable").then_some(*at)
+                });
+            if let Some(at) = found {
+                return at - sent;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no answer for {id}");
+    }
+
+    #[tokio::test]
+    async fn a_slow_broker_keeps_the_session_and_control_flows() {
+        // The broker reads 128 KiB/s. A frame that does not reach the socket
+        // in rumqttc's 5 s flush timeout ends the session.
+        let broker = fake_broker(Some(128 << 10), true).await;
+        let (session, listener, dir) = device(broker.port, "slow");
+        let _taken = flood(listener);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut worst = Duration::ZERO;
+        for i in 0..8 {
+            worst = worst.max(round_trip(&broker, &format!("s{i}")).await);
+            assert!(!session.is_finished(), "session ended: {:?}", session.await);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert!(worst < Duration::from_secs(4), "control waited {worst:?}");
+        assert!(broker.seen.lock().unwrap().data > 0, "data flows");
+        session.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_broker_that_never_acks_data_holds_the_budget_and_control_flows() {
+        let broker = fake_broker(None, false).await;
+        let (session, listener, dir) = device(broker.port, "noack");
+        let taken = flood(listener);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        // One unacknowledged frame of the largest size fills the window.
+        assert_eq!(broker.seen.lock().unwrap().data, 1);
+        // The budget stays held: conn takes the 4 MiB budget, the window,
+        // and what fits in the socket buffer, then stops reading.
+        let budget = crate::extensions::DATA_BYTES / crate::extensions::MAX_FRAME;
+        let n = taken.load(Ordering::Relaxed);
+        assert!(n <= budget + 4, "conn took {n} frames");
+        let rtt = round_trip(&broker, "n1").await;
+        assert!(rtt < Duration::from_secs(1), "control waited {rtt:?}");
+        assert!(!session.is_finished(), "session ended: {:?}", session.await);
+        session.abort();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

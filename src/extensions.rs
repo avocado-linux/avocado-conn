@@ -11,10 +11,17 @@
 //! extension to conn only), published unchanged on `data/<id>/<key>`.
 //!
 //! Control events share the local handler's event queue. Data has its own
-//! queue, bounded for each extension by bytes plus a fixed cost per frame. While an OS or runtime update
-//! is in progress, conn drops data frames (the extension sends them again
-//! after its `data_ack` timeout), so extension data never competes with an
-//! update. Control frames keep flowing.
+//! queue, bounded for each extension by bytes plus a fixed cost per frame.
+//! A frame holds its budget until the broker acknowledges it (see
+//! `publish.rs`). While an OS or runtime update is in progress, conn drops
+//! data frames (the extension sends them again after its `data_ack`
+//! timeout), so extension data never competes with an update. Control frames
+//! keep flowing.
+//!
+//! conn records the id of each command it sends to an extension. It
+//! publishes a `command_*` reply only from the extension that got the
+//! command, and it answers `extension_unavailable` for each command that it
+//! drops before the extension answers.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -39,8 +46,8 @@ pub const UPDATE_MARKER: &str = "/var/lib/avocado/pending-update.json";
 /// How often the directory is scanned for added and removed sockets.
 const SCAN: Duration = Duration::from_secs(5);
 /// Data budget for each extension: payload bytes plus `FRAME_COST` for each
-/// queued frame. When full, conn stops reading that extension's socket until
-/// frames are published.
+/// frame, from the socket read until the broker's PUBACK. When full, conn
+/// stops reading that extension's socket.
 pub const DATA_BYTES: usize = 4 << 20;
 /// Budget charged for each data frame in addition to its payload. It covers
 /// the frame's metadata and key, so small frames cannot queue without limit.
@@ -51,14 +58,20 @@ const UPDATE_POLL: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(1)
 };
-/// Largest frame accepted from an extension: the MQTT packet ceiling minus room
-/// for the topic and fixed header, so every accepted frame can be published.
-/// Larger frames are read and discarded, and the stream continues.
-const MAX_FRAME: usize = crate::mqtt::MAX_PACKET - 1024;
+/// Largest frame accepted from an extension, the same limit as the extension
+/// SDK (`wire::MAX_FRAME`). rumqttc gives each packet 5 s to reach the
+/// socket, so a link must take a frame of this size in 5 s while the data
+/// window is full (see `publish::DATA_WINDOW`): about 60 KiB/s. Larger
+/// frames are read and discarded, and the stream continues.
+pub(crate) const MAX_FRAME: usize = 256 << 10;
+const _: () = assert!(MAX_FRAME + 1024 <= crate::mqtt::MAX_PACKET);
 /// Messages queued for each extension (conn to extension).
 const QUEUE: usize = 256;
 /// Messages held while an extension is unreachable. Oldest dropped beyond this.
 const HOLD: usize = 64;
+/// Command ids kept for each extension until its `command_result`. Beyond
+/// this the oldest is forgotten, and a reply for it is dropped.
+const OPEN_COMMANDS: usize = 256;
 const KIND_CONTROL: u8 = 1;
 const KIND_DATA: u8 = 2;
 /// A write the extension does not take within this drops the connection; the
@@ -80,19 +93,55 @@ const ALLOWED_EVENTS: [&str; 4] = [
 ];
 
 /// One data frame from an extension, for `data/<id>/<key>`. Its bytes count
-/// against the extension's queue until the frame is dropped.
+/// against the extension's budget until `budget` is dropped.
 pub struct Frame {
     pub extension: String,
     pub payload: Vec<u8>,
-    _budget: OwnedSemaphorePermit,
+    pub budget: OwnedSemaphorePermit,
 }
 
-type Routes = Arc<Mutex<HashMap<String, mpsc::Sender<String>>>>;
+/// The connection to one extension, and the ids of the commands sent to it
+/// that have no `command_result` yet.
+struct Route {
+    tx: mpsc::Sender<String>,
+    commands: VecDeque<serde_json::Value>,
+}
+
+impl Route {
+    fn new(tx: mpsc::Sender<String>) -> Self {
+        Self {
+            tx,
+            commands: VecDeque::new(),
+        }
+    }
+
+    fn open(&mut self, id: &serde_json::Value) {
+        if self.commands.contains(id) {
+            return;
+        }
+        if self.commands.len() == OPEN_COMMANDS {
+            self.commands.pop_front();
+            warn!("too many open extension commands, oldest forgotten");
+        }
+        self.commands.push_back(id.clone());
+    }
+
+    fn close(&mut self, id: &serde_json::Value) -> bool {
+        let Some(at) = self.commands.iter().position(|c| c == id) else {
+            return false;
+        };
+        self.commands.remove(at);
+        true
+    }
+}
+
+type Routes = Arc<Mutex<HashMap<String, Route>>>;
 
 /// The extension bridge: routes server messages to extensions and yields their
 /// data frames to the MQTT loop.
 pub struct Extensions {
     routes: Routes,
+    events: mpsc::Sender<String>,
     connected: watch::Sender<bool>,
     keys: watch::Receiver<Vec<String>>,
     data: mpsc::Receiver<Frame>,
@@ -131,7 +180,8 @@ impl Extensions {
         let ctx = Ctx {
             device_id,
             state,
-            events,
+            events: events.clone(),
+            routes: routes.clone(),
             frames: frames_tx,
             marker: marker.clone(),
             dropped: dropped.clone(),
@@ -140,6 +190,7 @@ impl Extensions {
         tokio::spawn(scan_loop(dir, scan, routes.clone(), keys_tx, ctx));
         Self {
             routes,
+            events,
             connected,
             keys,
             data,
@@ -151,17 +202,36 @@ impl Extensions {
     /// Send a server message to the extension it is for: a `command` whose
     /// `command` starts with `<key>.`, or a `data_ack` whose `extension`
     /// matches. Returns false when no extension socket takes it, so the caller
-    /// keeps its old handling.
+    /// keeps its old handling. A command that the queue cannot take gets
+    /// `extension_unavailable`.
     pub fn route(&self, msg: &serde_json::Value) -> bool {
         let Some(extension) = target(msg) else {
             return false;
         };
-        let routes = self.routes.lock().unwrap();
-        let Some(tx) = routes.get(extension) else {
+        let mut routes = self.routes.lock().unwrap();
+        let Some(route) = routes.get_mut(extension) else {
             return false;
         };
-        if tx.try_send(msg.to_string()).is_err() {
+        let id = command_id(msg);
+        if let Some(id) = id {
+            route.open(id);
+        }
+        if route.tx.try_send(msg.to_string()).is_err() {
             warn!(extension, "extension queue full or closed, message dropped");
+            if let Some(id) = id {
+                route.close(id);
+                fail(&self.events, extension, id);
+            }
+        }
+        true
+    }
+
+    /// False when an update started after the frame left the queue. The
+    /// frame is then dropped and counted.
+    pub fn still_allowed(&self, frame: &Frame) -> bool {
+        if update_in_progress(&self.marker) {
+            drop_for_update(&frame.extension, &self.dropped);
+            return false;
         }
         true
     }
@@ -212,9 +282,25 @@ impl Extensions {
         )
     }
 
+    /// Start on a test directory, with no update marker.
+    #[cfg(test)]
+    pub fn start_for_test(dir: PathBuf, device_id: &str, events: mpsc::Sender<String>) -> Self {
+        let marker = dir.join("pending-update.json");
+        Self::start_in(
+            dir,
+            marker,
+            Duration::from_millis(20),
+            device_id.into(),
+            events,
+        )
+    }
+
     #[cfg(test)]
     pub fn insert_route(&self, extension: &str, tx: mpsc::Sender<String>) {
-        self.routes.lock().unwrap().insert(extension.into(), tx);
+        self.routes
+            .lock()
+            .unwrap()
+            .insert(extension.into(), Route::new(tx));
     }
 }
 
@@ -224,6 +310,7 @@ struct Ctx {
     device_id: String,
     state: watch::Receiver<bool>,
     events: mpsc::Sender<String>,
+    routes: Routes,
     frames: mpsc::UnboundedSender<Frame>,
     marker: PathBuf,
     dropped: Arc<AtomicU64>,
@@ -250,6 +337,34 @@ fn target(msg: &serde_json::Value) -> Option<&str> {
     }
 }
 
+/// The id of a `command` message.
+fn command_id(msg: &serde_json::Value) -> Option<&serde_json::Value> {
+    (msg.get("type")?.as_str()? == "command")
+        .then(|| msg.get("id"))
+        .flatten()
+}
+
+/// The `command_result` that tells Connect the extension cannot take the
+/// command, so Connect does not wait for it to expire.
+fn unavailable_result(id: Option<&serde_json::Value>) -> String {
+    serde_json::json!({
+        "type": "command_result",
+        "id": id,
+        "ok": false,
+        "error": "extension_unavailable",
+    })
+    .to_string()
+}
+
+/// Publish `extension_unavailable` for a command that conn dropped. Never
+/// waits: when the event queue is full, the result is dropped and logged.
+fn fail(events: &mpsc::Sender<String>, extension: &str, id: &serde_json::Value) {
+    warn!(extension, %id, "extension command dropped, answering extension_unavailable");
+    if events.try_send(unavailable_result(Some(id))).is_err() {
+        warn!(extension, %id, "event queue full, extension_unavailable not sent");
+    }
+}
+
 /// The `command_result` for an extension command that no socket takes: the
 /// extension is not installed or not running. `None` for anything else.
 pub fn unavailable(msg: &serde_json::Value) -> Option<String> {
@@ -258,22 +373,15 @@ pub fn unavailable(msg: &serde_json::Value) -> Option<String> {
     }
     let extension = target(msg)?;
     warn!(extension, "no socket for this extension, command refused");
-    Some(
-        serde_json::json!({
-            "type": "command_result",
-            "id": msg.get("id"),
-            "ok": false,
-            "error": "extension_unavailable",
-        })
-        .to_string(),
-    )
+    Some(unavailable_result(msg.get("id")))
 }
 
 /// Validate a control payload from `extension`: a JSON object with an allowed
-/// string `type`. Returns the event to publish, unchanged.
+/// string `type`. Returns the checked event as compact JSON. conn publishes
+/// these bytes, not the extension's text: with a duplicate key, other parsers
+/// can keep a different value than the one checked here.
 fn control_event(extension: &str, payload: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(payload).ok()?.trim();
-    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(payload).ok()?;
     let ty = v.as_object()?.get("type")?.as_str()?;
     let own = ty
         .strip_prefix(extension)
@@ -286,7 +394,34 @@ fn control_event(extension: &str, payload: &[u8]) -> Option<String> {
         );
         return None;
     }
-    Some(text.to_string())
+    Some(v.to_string())
+}
+
+/// For a `command_*` reply: true when the command was sent to `extension`
+/// and has no `command_result` yet. A `command_result` closes the command.
+/// Other events need no command.
+fn reply_allowed(routes: &Routes, extension: &str, event: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(event) else {
+        return false;
+    };
+    let ty = v["type"].as_str().unwrap_or_default();
+    if !ALLOWED_EVENTS.contains(&ty) {
+        return true;
+    }
+    let mut routes = routes.lock().unwrap();
+    let Some(route) = routes.get_mut(extension) else {
+        return false;
+    };
+    let id = &v["id"];
+    let open = if ty == "command_result" {
+        route.close(id)
+    } else {
+        route.commands.contains(id)
+    };
+    if !open {
+        warn!(extension, ty, %id, "extension: dropping reply for a command it did not get");
+    }
+    open
 }
 
 /// True while an OS update is pending or in trial, or conn is applying a
@@ -379,7 +514,13 @@ async fn scan_loop(
             if !keep {
                 info!(extension, "extension socket removed");
                 task.abort();
-                routes.lock().unwrap().remove(extension);
+                // The task held or queued these commands, or the extension
+                // had them and is gone. None of them gets an answer now.
+                if let Some(route) = routes.lock().unwrap().remove(extension) {
+                    for id in &route.commands {
+                        fail(&ctx.events, extension, id);
+                    }
+                }
             }
             keep
         });
@@ -390,7 +531,10 @@ async fn scan_loop(
             info!(extension, "extension socket found");
             let (tx, rx) = mpsc::channel(QUEUE);
             let socket = dir.join(format!("{extension}.sock"));
-            routes.lock().unwrap().insert(extension.clone(), tx);
+            routes
+                .lock()
+                .unwrap()
+                .insert(extension.clone(), Route::new(tx));
             let task = tokio::spawn(run(extension.clone(), socket, rx, ctx.clone()));
             tasks.insert(extension, task);
         }
@@ -459,7 +603,7 @@ async fn skip(rd: &mut OwnedReadHalf, len: usize) -> bool {
 /// Read frames from an extension until EOF. Control events go to `ctx.events`
 /// and data frames to `ctx.frames`. While an update is in progress, data
 /// frames are dropped. Reading stops while the extension's data budget is
-/// full, until frames are published or an update starts.
+/// full, until the broker acknowledges frames or an update starts.
 async fn read_frames(extension: String, mut rd: OwnedReadHalf, budget: Arc<Semaphore>, ctx: Ctx) {
     loop {
         let mut head = [0u8; 5];
@@ -514,7 +658,7 @@ async fn read_frames(extension: String, mut rd: OwnedReadHalf, budget: Arc<Semap
                 let frame = Frame {
                     extension: extension.clone(),
                     payload,
-                    _budget: permit,
+                    budget: permit,
                 };
                 if ctx.frames.send(frame).is_err() {
                     return;
@@ -522,6 +666,7 @@ async fn read_frames(extension: String, mut rd: OwnedReadHalf, budget: Arc<Semap
             }
             None => {
                 if let Some(ev) = control_event(&extension, &payload)
+                    && reply_allowed(&ctx.routes, &extension, &ev)
                     && ctx.events.send(ev).await.is_err()
                 {
                     return;
@@ -529,6 +674,44 @@ async fn read_frames(extension: String, mut rd: OwnedReadHalf, budget: Arc<Semap
             }
         }
     }
+}
+
+/// A held message was dropped. A command gets `extension_unavailable`.
+fn drop_held(ctx: &Ctx, extension: &str, msg: &str) {
+    let Ok(msg) = serde_json::from_str::<serde_json::Value>(msg) else {
+        return;
+    };
+    let Some(id) = command_id(&msg) else {
+        return;
+    };
+    if let Some(route) = ctx.routes.lock().unwrap().get_mut(extension) {
+        route.close(id);
+    }
+    fail(&ctx.events, extension, id);
+}
+
+/// True when the process that listens on an extension socket may use it:
+/// root, or the user conn runs as. In a device image conn runs as root, so
+/// only root extensions are accepted. A socket from another user (for
+/// example a service with `User=` that replaced a socket in the shared
+/// directory) is refused.
+fn peer_allowed(peer: u32, own: u32) -> bool {
+    peer == 0 || peer == own
+}
+
+/// Connect to an extension socket and check who listens on it.
+async fn connect(socket: &Path) -> std::io::Result<UnixStream> {
+    let stream = UnixStream::connect(socket).await?;
+    let peer = stream.peer_cred()?.uid();
+    // conn's own uid: the peer of one end of a socket pair is this process.
+    let own = UnixStream::pair()?.0.peer_cred()?.uid();
+    if !peer_allowed(peer, own) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("socket owner uid {peer} is not root"),
+        ));
+    }
+    Ok(stream)
 }
 
 /// Keep a connection to one extension's socket. Like `local_handler::run`:
@@ -544,7 +727,7 @@ async fn run(
     let mut backoff = Duration::from_secs(1);
     let mut held: VecDeque<String> = Default::default();
     loop {
-        match UnixStream::connect(&socket).await {
+        match connect(&socket).await {
             Ok(stream) => {
                 info!(extension, held = held.len(), "extension connected");
                 backoff = Duration::from_secs(1);
@@ -597,9 +780,11 @@ async fn run(
                 _ = &mut wait => break,
                 msg = inbound.recv() => match msg {
                     Some(m) => {
-                        if held.len() == HOLD {
-                            held.pop_front();
+                        if held.len() == HOLD
+                            && let Some(old) = held.pop_front()
+                        {
                             warn!(extension, "extension unreachable, oldest held message dropped");
+                            drop_held(&ctx, &extension, &old);
                         }
                         held.push_back(m);
                     }
@@ -673,7 +858,8 @@ mod tests {
             r#"{"type":"command_refresh","id":"1"}"#,
             r#"{"type":"observability.health","ok":true}"#,
         ] {
-            assert_eq!(ev("observability", ok).as_deref(), Some(ok));
+            let got: Value = serde_json::from_str(&ev("observability", ok).unwrap()).unwrap();
+            assert_eq!(got, serde_json::from_str::<Value>(ok).unwrap());
         }
         for bad in [
             r#"{"type":"shadow"}"#,
@@ -691,6 +877,31 @@ mod tests {
             assert!(ev("observability", bad).is_none(), "{bad}");
         }
         assert!(control_event("observability", &[0xff, 0xfe]).is_none());
+    }
+
+    #[test]
+    fn only_root_or_conns_own_user_may_listen_on_an_extension_socket() {
+        // conn as root (a device image).
+        assert!(peer_allowed(0, 0));
+        assert!(!peer_allowed(1000, 0));
+        // conn as a user (tests, a development host).
+        assert!(peer_allowed(0, 1000));
+        assert!(peer_allowed(1000, 1000));
+        assert!(!peer_allowed(1001, 1000));
+    }
+
+    #[test]
+    fn a_duplicate_type_key_cannot_get_past_the_filter() {
+        // serde_json keeps the last `type`, a first-key-wins parser keeps
+        // the first. The published bytes must be the checked value.
+        let sent = r#"{"type":"shadow","tunnels":false,"type":"command_ack"}"#;
+        let ev = control_event("logging", sent.as_bytes()).expect("allowed as command_ack");
+        assert_eq!(ev.matches("\"type\"").count(), 1, "{ev}");
+        assert!(!ev.contains("shadow"), "{ev}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&ev).unwrap()["type"],
+            "command_ack"
+        );
     }
 
     #[tokio::test]
@@ -796,10 +1007,8 @@ mod tests {
         // Control events: allowed ones are published, reserved ones dropped.
         send(&mut s, 1, br#"{"type":"presence"}"#).await;
         send(&mut s, 1, br#"{"type":"command_ack","id":"c1"}"#).await;
-        assert_eq!(
-            f.events.recv().await.unwrap(),
-            r#"{"type":"command_ack","id":"c1"}"#
-        );
+        let ev: Value = serde_json::from_str(&f.events.recv().await.unwrap()).unwrap();
+        assert_eq!(ev, json!({"type":"command_ack","id":"c1"}));
 
         // Data frames come out unchanged, tagged with the extension.
         let body = [0u8, 2, b'{', b'}', 0xff, 0x00];
@@ -889,10 +1098,8 @@ mod tests {
             br#"{"type":"logging.state","transport":"desktop"}"#,
         )
         .await;
-        assert_eq!(
-            f.events.recv().await.unwrap(),
-            r#"{"type":"logging.state","transport":"desktop"}"#
-        );
+        let ev: Value = serde_json::from_str(&f.events.recv().await.unwrap()).unwrap();
+        assert_eq!(ev, json!({"type":"logging.state","transport":"desktop"}));
         let early =
             tokio::time::timeout(Duration::from_millis(100), f.extensions.next_data()).await;
         assert!(early.is_err(), "no data while the update marker exists");
@@ -975,20 +1182,33 @@ mod tests {
 
     #[tokio::test]
     async fn small_data_frames_are_charged_a_cost_per_frame() {
-        let f = fake("small");
+        let mut f = fake("small");
         let listener = tokio::net::UnixListener::bind(f.dir.join("logging.sock")).unwrap();
         let (mut s, _) = listener.accept().await.unwrap();
         recv(&mut s).await;
-        // Far fewer payload bytes than DATA_BYTES, but more frames than the
-        // budget allows when each frame also costs FRAME_COST.
-        let n = 2 * DATA_BYTES / FRAME_COST;
+        // 1-byte frames. By payload bytes alone the budget takes all of
+        // them. With FRAME_COST it takes about DATA_BYTES / FRAME_COST. The
+        // rest (16 times that, about 1.5 MiB) is far more than a socket
+        // buffer holds, so the write cannot complete while nothing is read.
+        let budget_frames = DATA_BYTES / (1 + FRAME_COST);
+        let n = 16 * DATA_BYTES / FRAME_COST;
         let mut buf = Vec::with_capacity(n * 6);
         for _ in 0..n {
             buf.extend_from_slice(&[2, 0, 0, 0, 1, b'x']);
         }
-        let writer = tokio::spawn(async move { s.write_all(&buf).await });
-        let done = tokio::time::timeout(Duration::from_secs(2), writer).await;
-        assert!(done.is_err(), "conn must stop reading at the frame budget");
+        assert!(n * 6 > 1 << 20 && n < DATA_BYTES);
+        let mut writer = tokio::spawn(async move { s.write_all(&buf).await.map(|_| s) });
+        let early = tokio::time::timeout(Duration::from_millis(500), &mut writer).await;
+        assert!(early.is_err(), "conn must stop reading at the frame budget");
+        // Each frame read holds budget until it is taken. Take them all: the
+        // write completes, and the frame count is exact.
+        let mut taken = 0;
+        while taken < n {
+            data(&mut f.extensions).await;
+            taken += 1;
+        }
+        let _s = writer.await.unwrap().unwrap();
+        assert!(budget_frames < n);
     }
 
     #[tokio::test]
@@ -1017,5 +1237,134 @@ mod tests {
         let _s = writer.await.unwrap();
         let next = tokio::time::timeout(Duration::from_millis(100), f.extensions.next_data()).await;
         assert!(next.is_err(), "no queued data during the update");
+    }
+
+    fn result_for(ev: &str) -> Option<Value> {
+        let v: Value = serde_json::from_str(ev).ok()?;
+        (v["type"] == "command_result" && v["error"] == "extension_unavailable")
+            .then_some(v["id"].clone())
+    }
+
+    async fn next_event(events: &mut mpsc::Receiver<String>) -> String {
+        tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("an event")
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_command_for_a_full_queue_gets_extension_unavailable() {
+        let mut f = fake("qfull");
+        let (tx, _rx) = mpsc::channel(1);
+        f.extensions.insert_route("logging", tx);
+        let cmd = |id: &str| json!({"type":"command","id":id,"command":"logging.boots"});
+        assert!(f.extensions.route(&cmd("q1")));
+        assert!(f.extensions.route(&cmd("q2")));
+        assert_eq!(
+            result_for(&next_event(&mut f.events).await),
+            Some(json!("q2"))
+        );
+    }
+
+    #[tokio::test]
+    async fn held_commands_get_extension_unavailable_when_the_socket_goes() {
+        let mut f = fake("gone");
+        let path = f.dir.join("logging.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let (s, _) = listener.accept().await.unwrap();
+        // The extension stops accepting, but its socket file stays: conn
+        // holds the command.
+        drop(s);
+        drop(listener);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            f.extensions
+                .route(&json!({"type":"command","id":"g1","command":"logging.boots"}))
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The socket goes before the extension is back.
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            result_for(&next_event(&mut f.events).await),
+            Some(json!("g1"))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_oldest_held_command_gets_extension_unavailable_when_dropped() {
+        let mut f = fake("holdmax");
+        let path = f.dir.join("logging.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let (s, _) = listener.accept().await.unwrap();
+        drop(s);
+        drop(listener);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for i in 0..=HOLD {
+            let id = format!("h{i}");
+            assert!(
+                f.extensions
+                    .route(&json!({"type":"command","id":id,"command":"logging.boots"}))
+            );
+        }
+        assert_eq!(
+            result_for(&next_event(&mut f.events).await),
+            Some(json!("h0"))
+        );
+        let more = tokio::time::timeout(Duration::from_millis(200), f.events.recv()).await;
+        assert!(more.is_err(), "only the dropped command gets a result");
+    }
+
+    #[tokio::test]
+    async fn an_extension_cannot_answer_another_extensions_command() {
+        let mut f = fake("cross");
+        let log_l = tokio::net::UnixListener::bind(f.dir.join("logging.sock")).unwrap();
+        let obs_l = tokio::net::UnixListener::bind(f.dir.join("observability.sock")).unwrap();
+        let (mut log, _) = log_l.accept().await.unwrap();
+        let (mut obs, _) = obs_l.accept().await.unwrap();
+        recv(&mut log).await;
+        recv(&mut obs).await;
+        let cmd = json!({"type":"command","id":"x1","command":"logging.boots"});
+        assert!(f.extensions.route(&cmd));
+        assert_eq!(recv(&mut log).await.1, cmd);
+        // observability answers the logging command, and one nobody sent.
+        send(
+            &mut obs,
+            1,
+            br#"{"type":"command_result","id":"x1","ok":true}"#,
+        )
+        .await;
+        send(&mut obs, 1, br#"{"type":"command_ack","id":"nope"}"#).await;
+        // logging answers its own command.
+        send(&mut log, 1, br#"{"type":"command_ack","id":"x1"}"#).await;
+        send(
+            &mut log,
+            1,
+            br#"{"type":"command_result","id":"x1","ok":true}"#,
+        )
+        .await;
+        // A second result for a finished command is dropped too.
+        send(
+            &mut log,
+            1,
+            br#"{"type":"command_result","id":"x1","ok":false}"#,
+        )
+        .await;
+        // Own events need no command id.
+        send(&mut log, 1, br#"{"type":"logging.state"}"#).await;
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            let v: Value = serde_json::from_str(&next_event(&mut f.events).await).unwrap();
+            got.push((v["type"].clone(), v["ok"].clone()));
+        }
+        assert_eq!(
+            got,
+            [
+                (json!("command_ack"), Value::Null),
+                (json!("command_result"), json!(true)),
+                (json!("logging.state"), Value::Null),
+            ]
+        );
+        let more = tokio::time::timeout(Duration::from_millis(200), f.events.recv()).await;
+        assert!(more.is_err(), "no other event: {more:?}");
     }
 }
