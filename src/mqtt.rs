@@ -1121,6 +1121,26 @@ mod tests {
         assert!(pending.contains_key("t1"));
     }
 
+    #[test]
+    fn derive_public_key_matches_rfc7748_vector() {
+        // RFC 7748 section 6.1, Alice's key pair.
+        use base64::Engine;
+        let hex = |s: &str| -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        let b64 = |b: Vec<u8>| base64::engine::general_purpose::STANDARD.encode(b);
+        let private = b64(hex(
+            "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
+        ));
+        let public = b64(hex(
+            "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+        ));
+        assert_eq!(derive_public_key(&private).unwrap(), public);
+    }
+
     #[tokio::test]
     async fn a_tunnel_that_cannot_be_prepared_is_nacked() {
         // rat answered the probe, but the request itself fails (here: no socket).
