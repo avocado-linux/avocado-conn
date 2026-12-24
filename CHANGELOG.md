@@ -14,6 +14,28 @@ and the project uses [Semantic Versioning](https://semver.org/).
   `AVOCADO_TARGET` in os-release (`/etc/os-release`, else
   `/usr/lib/os-release`). Images without that line send no `target`. See
   `docs/device-shadow.md`.
+- Extension sockets: conn connects to each socket in
+  `/run/avocado/extension-sockets/` (scanned at start and every 5 s). It
+  sends `<key>.` commands, matching `data_ack` messages and `conn_state` to the
+  extension, publishes the extension's control events on `event/<id>`, and
+  publishes its data frames unchanged on `data/<id>/<key>`. Data frames are
+  at most 256 KiB. Data has its own budget (4 MiB for each extension, held
+  until the broker's PUBACK) and a 288 KiB window of unacknowledged data,
+  goes after conn's own messages, never makes conn wait, and is dropped
+  while an update is in progress (control frames continue). No config
+  needed. With no sockets, nothing changes. See `docs/extension-sockets.md`.
+- conn accepts an extension socket only when the listening process runs as
+  root (`SO_PEERCRED`). It publishes an extension's `command_*` replies only
+  for commands that it sent to that extension, and answers
+  `extension_unavailable` for each command that it drops before the
+  extension answers.
+- Without `[local_handler]`, a `<key>.` command for an extension with no
+  socket gets `command_result` with `"ok":false` and
+  `"error":"extension_unavailable"` at once, so Connect does not wait for
+  it to expire. With `[local_handler]` configured, nothing changes.
+- The shadow has `"extensions"`: the sorted keys of the extensions with a
+  socket, for example `["logging","observability"]`. conn publishes a new
+  shadow when this set changes.
 
 ## [0.3.0] - 2026-11-16
 

@@ -63,8 +63,9 @@ pub async fn run(
 
     // Optional local handler bridge; None leaves message handling unchanged.
     // Its events get their own bounded queue so a chatty handler can't grow
-    // memory or crowd out conn's own events during an MQTT outage. Without a
-    // handler the sender is just held, so the queue never yields.
+    // memory or crowd out conn's own events during an MQTT outage. Extension
+    // control events use the same queue. Without a handler or an extension the
+    // queue never yields.
     let (handler_events_tx, mut handler_events_rx) =
         tokio::sync::mpsc::channel::<String>(crate::local_handler::EVENTS);
     let local_handler = local_handler_socket.map(|socket| {
@@ -77,7 +78,12 @@ pub async fn run(
         tx
     });
 
-    // Expiry watchdog — independent of MQTT connection state.
+    // Extension sockets in /run/avocado/extension-sockets. With none there,
+    // nothing runs.
+    let mut extensions =
+        crate::extensions::Extensions::start(mqtt_cfg.username.clone(), handler_events_tx.clone());
+
+    // Expiry watchdog: independent of MQTT connection state.
     {
         let tunnels = active_tunnels.clone();
         let cfg = tunnel_config.clone();
@@ -87,11 +93,12 @@ pub async fn run(
         });
     }
 
-    // Rat availability watchdog — re-probes the rat socket every 30s and
+    // Rat availability watchdog: re-probes the rat socket every 30s and
     // publishes an updated shadow if the value changes. This handles both
     // boot races (rat starts after conn) and runtime restarts of rat. If the
     // startup probe missed rat, the first few re-probes come fast: after an OTA
-    // activation conn can start before rat binds its socket.
+    // activation conn can start before rat binds its socket. A change in the
+    // set of extension sockets also publishes an updated shadow.
     {
         let rat = rat_available.clone();
         let socket_path = rat_socket_path.clone();
@@ -100,42 +107,62 @@ pub async fn run(
         let avocadoctl = avocadoctl_socket.clone();
         let rt_cfg = runtime.clone();
         let mut fast_left = if initial { 0 } else { FAST_RAT_PROBES };
+        let mut keys = extensions.keys();
+        keys.borrow_and_update();
         tokio::spawn(async move {
+            let probe = tokio::time::sleep(next_rat_probe_delay(&mut fast_left));
+            tokio::pin!(probe);
+            let mut keys_open = true;
             loop {
-                tokio::time::sleep(next_rat_probe_delay(&mut fast_left)).await;
-                let now_available = probe_rat(&socket_path).await;
-                if now_available {
-                    fast_left = 0;
-                }
-                let was_available = rat.load(Ordering::Relaxed);
-                if now_available != was_available {
-                    info!(
-                        was = was_available,
-                        now = now_available,
-                        "rat availability changed"
-                    );
-                    rat.store(now_available, Ordering::Relaxed);
-                    // Publish updated shadow so the server knows immediately.
-                    let mut shadow = serde_json::json!({
-                        "type": "shadow",
-                        "tunnels": now_available,
-                        "keepalive_secs": keepalive,
-                    });
-                    crate::os_release::add_target(&mut shadow);
-                    if let Some(v) = mqtt::varlink_get_root_version(&avocadoctl).await {
-                        shadow["root_version"] = serde_json::json!(v);
+                tokio::select! {
+                    _ = &mut probe => {
+                        probe
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + next_rat_probe_delay(&mut fast_left));
+                        let now_available = probe_rat(&socket_path).await;
+                        if now_available {
+                            fast_left = 0;
+                        }
+                        let was_available = rat.load(Ordering::Relaxed);
+                        if now_available == was_available {
+                            continue;
+                        }
+                        info!(
+                            was = was_available,
+                            now = now_available,
+                            "rat availability changed"
+                        );
+                        rat.store(now_available, Ordering::Relaxed);
                     }
-                    if let Some(rt) = mqtt::varlink_get_active_runtime(&avocadoctl).await {
-                        shadow["runtime_id"] = serde_json::json!(rt.id);
-                        shadow["runtime_name"] = serde_json::json!(rt.name);
-                        shadow["runtime_version"] = serde_json::json!(rt.version);
-                    } else if let Some(ref rt) = rt_cfg {
-                        shadow["runtime_id"] = serde_json::json!(rt.id);
-                        shadow["runtime_name"] = serde_json::json!(rt.name);
-                        shadow["runtime_version"] = serde_json::json!(rt.version);
+                    changed = keys.changed(), if keys_open => {
+                        if changed.is_err() {
+                            keys_open = false;
+                            continue;
+                        }
+                        info!(extensions = ?*keys.borrow_and_update(), "extension sockets changed");
                     }
-                    let _ = tx.send(shadow.to_string());
                 }
+                // Publish updated shadow so the server knows immediately.
+                let mut shadow = serde_json::json!({
+                    "type": "shadow",
+                    "tunnels": rat.load(Ordering::Relaxed),
+                    "keepalive_secs": keepalive,
+                    "extensions": *keys.borrow(),
+                });
+                crate::os_release::add_target(&mut shadow);
+                if let Some(v) = mqtt::varlink_get_root_version(&avocadoctl).await {
+                    shadow["root_version"] = serde_json::json!(v);
+                }
+                if let Some(rt) = mqtt::varlink_get_active_runtime(&avocadoctl).await {
+                    shadow["runtime_id"] = serde_json::json!(rt.id);
+                    shadow["runtime_name"] = serde_json::json!(rt.name);
+                    shadow["runtime_version"] = serde_json::json!(rt.version);
+                } else if let Some(ref rt) = rt_cfg {
+                    shadow["runtime_id"] = serde_json::json!(rt.id);
+                    shadow["runtime_name"] = serde_json::json!(rt.name);
+                    shadow["runtime_version"] = serde_json::json!(rt.version);
+                }
+                let _ = tx.send(shadow.to_string());
             }
         });
     }
@@ -148,7 +175,7 @@ pub async fn run(
         let outbox_tx_loop = outbox_tx.clone();
         async move {
             loop {
-                match mqtt::connect_and_run(
+                let result = mqtt::connect_and_run(
                     &mqtt_cfg,
                     intervals.keepalive_secs,
                     tunnel_config.clone(),
@@ -164,9 +191,11 @@ pub async fn run(
                     runtime.clone(),
                     &avocadoctl_socket,
                     local_handler.as_ref(),
+                    &mut extensions,
                 )
-                .await
-                {
+                .await;
+                extensions.set_connected(false);
+                match result {
                     Ok(()) => {
                         info!("MQTT connection closed cleanly");
                     }
@@ -176,7 +205,7 @@ pub async fn run(
                 }
 
                 if *shutdown_rx.borrow() {
-                    info!("shutdown signaled — not reconnecting");
+                    info!("shutdown signaled: not reconnecting");
                     break;
                 }
 
@@ -184,7 +213,7 @@ pub async fn run(
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(5)) => {}
                     _ = shutdown_rx.changed() => {
-                        info!("shutdown signaled during reconnect delay — exiting");
+                        info!("shutdown signaled during reconnect delay: exiting");
                         break;
                     }
                 }
@@ -208,7 +237,7 @@ pub async fn run(
         info!("received SIGINT");
     }
 
-    info!("shutting down — closing active tunnels");
+    info!("shutting down: closing active tunnels");
 
     mqtt::shutdown_tunnels(&active_tunnels, &tunnel_config, &outbox_tx).await;
 
