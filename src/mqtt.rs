@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
+use tokio::sync::Notify;
 use tracing::{error, info, warn};
 
 use crate::agent::AbortOnDrop;
@@ -23,9 +24,28 @@ const DEVICE_PORT_HI: u16 = 65_535;
 /// nudge, so a reconnect mid-update does not start a second one.
 static UPDATES: UpdateGate = UpdateGate::new();
 
+/// Waits between attempts of a failed update. Connect re-nudges no sooner than
+/// ten minutes, so without these a moment of no DNS costs that long.
+const RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+    Duration::from_secs(120),
+    Duration::from_secs(300),
+];
+
+/// Only a failed fetch is worth asking again. Everything else (a refusal, a
+/// bad signature or hash) gets the same answer, and a hash mismatch would
+/// download the image again each time. The text is avocadoctl's FetchFailed.
+fn is_retryable(error: &str) -> bool {
+    error.contains("Failed to fetch")
+}
+
 struct UpdateGate {
     in_flight: AtomicBool,
     requested: AtomicBool,
+    /// The slot holder is between attempts, so nothing is being applied.
+    waiting: AtomicBool,
+    wake: Notify,
 }
 
 impl UpdateGate {
@@ -33,6 +53,55 @@ impl UpdateGate {
         Self {
             in_flight: AtomicBool::new(false),
             requested: AtomicBool::new(false),
+            waiting: AtomicBool::new(false),
+            wake: Notify::const_new(),
+        }
+    }
+
+    /// The slot is taken and its holder is not sitting out a retry delay.
+    /// This still covers the time between a successful reply and the pass
+    /// recording what it left behind.
+    fn applying(&self) -> bool {
+        self.in_flight.load(Ordering::SeqCst) && !self.waiting.load(Ordering::SeqCst)
+    }
+
+    /// Run `attempt` until it succeeds, is refused, or the delays run out.
+    /// `None` when a nudge arrived while waiting: the next pass takes over.
+    async fn with_retry<T, F, Fut>(&self, mut attempt: F) -> Option<anyhow::Result<T>>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<T>>,
+    {
+        let mut delays = RETRY_DELAYS.into_iter();
+        loop {
+            let result = attempt().await;
+            let delay = match &result {
+                Err(e) if is_retryable(&e.to_string()) => delays.next(),
+                _ => None,
+            };
+            let Some(delay) = delay else {
+                return Some(result);
+            };
+            if let Err(e) = &result {
+                warn!("runtime update failed, will retry: {e}");
+            }
+            self.waiting.store(true, Ordering::SeqCst);
+            let nudged = tokio::select! {
+                _ = tokio::time::sleep(delay) => false,
+                _ = self.nudged() => true,
+            };
+            self.waiting.store(false, Ordering::SeqCst);
+            if nudged {
+                return None;
+            }
+        }
+    }
+
+    /// Resolves once a nudge is waiting. The flag is the truth: `wake` may hold
+    /// a permit from a nudge an earlier pass already served.
+    async fn nudged(&self) {
+        while !self.requested.load(Ordering::SeqCst) {
+            self.wake.notified().await;
         }
     }
 
@@ -40,6 +109,7 @@ impl UpdateGate {
     /// the running one sees `requested` and does another pass.
     fn nudge(&'static self) -> Option<UpdateSlot> {
         self.requested.store(true, Ordering::SeqCst);
+        self.wake.notify_one();
         self.claim()
     }
 
@@ -83,6 +153,13 @@ impl Drop for UpdateSlot {
     fn drop(&mut self) {
         self.0.in_flight.store(false, Ordering::SeqCst);
     }
+}
+
+/// True while conn is applying a runtime update. False during the wait before
+/// a retry, when nothing is being downloaded or written.
+#[expect(dead_code, reason = "for the add-on sockets code")]
+pub(crate) fn update_applying() -> bool {
+    UPDATES.applying()
 }
 
 /// Shared map from tunnel_id to (expiry_unix_secs, tunnel_prn).
@@ -537,7 +614,14 @@ async fn handle_server_message(
                     let (tx, runtime_clone, rat) = (tx.clone(), runtime_clone.clone(), rat.clone());
                     let outcome = outcome.clone();
                     async move {
-                    let result = varlink_add_from_url(&socket, &tuf, &jwt, Some(&artifacts)).await;
+                    let Some(result) = UPDATES
+                        .with_retry(|| {
+                            varlink_add_from_url(&socket, &tuf, &jwt, Some(&artifacts))
+                        })
+                        .await
+                    else {
+                        return;
+                    };
                     let event = update_result_event(&result);
                     match &result {
                         Ok(reply) => {
@@ -1087,8 +1171,9 @@ pub fn cached_trial(state: &SharedOutcome) -> Option<Trial> {
 
 /// True while a runtime waits for a reboot or is in its health trial, so
 /// other traffic can give way to the update. Only locks, so it is cheap to
-/// call often. It does not cover the apply itself, or an update applied
-/// without conn since the last connection.
+/// call often. It does not cover the apply itself, which is
+/// `update_applying()`, or an update applied without conn since the last
+/// connection.
 #[cfg_attr(not(test), expect(dead_code, reason = "for the add-on sockets code"))]
 pub fn update_hold(state: &SharedOutcome) -> bool {
     let state = state.lock().unwrap();
@@ -1439,6 +1524,206 @@ mod tests {
             lh,
         )
         .await
+    }
+
+    /// An avocadoctl socket that answers the first `failures` AddFromUrl calls
+    /// with a fetch error and everything after with an empty success.
+    fn fake_avocadoctl(
+        name: &str,
+        failures: usize,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let sock = std::env::temp_dir().join(format!("conn-{name}-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let adds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = adds.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                conn.read_to_end(&mut request).await.unwrap();
+                let is_add = String::from_utf8_lossy(&request).contains("AddFromUrl");
+                let reply: &[u8] = if is_add && seen.fetch_add(1, Ordering::SeqCst) < failures {
+                    b"{\"error\":\"org.avocado.Runtimes.UpdateFailed\",\"parameters\":{\"reason\":\"Failed to fetch https://tuf.invalid/metadata/timestamp.json: io: failed to lookup address information\"}}\0"
+                } else {
+                    b"{\"parameters\":{}}\0"
+                };
+                conn.write_all(reply).await.unwrap();
+            }
+        });
+        (sock.to_string_lossy().into(), adds)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_nudge_recovers_from_a_failed_fetch() {
+        let (sock, adds) = fake_avocadoctl("retry", 1);
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
+        handle_server_message(
+            r#"{"type":0}"#,
+            &mut HashMap::new(),
+            &crate::config::TunnelConfig::default(),
+            &Arc::new(Mutex::new(HashMap::new())),
+            &Arc::new(AtomicBool::new(false)),
+            "",
+            "",
+            Some("https://tuf.invalid/"),
+            Some("https://artifacts.invalid/"),
+            &None,
+            &sock,
+            "/nonexistent-avocadoctl",
+            &out_tx,
+            30,
+            &SharedOutcome::default(),
+            None,
+        )
+        .await;
+
+        let results = loop {
+            let event: serde_json::Value =
+                serde_json::from_str(&out_rx.recv().await.unwrap()).unwrap();
+            if event["type"] == "update_result" {
+                break event;
+            }
+        };
+
+        assert_eq!(results["success"], true, "{results}");
+        assert_eq!(adds.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fetch_that_keeps_failing_is_given_up_after_the_last_delay() {
+        let attempts = std::cell::Cell::new(0);
+        let started = tokio::time::Instant::now();
+        let result = gate()
+            .with_retry(|| {
+                attempts.set(attempts.get() + 1);
+                async { Err::<(), _>(anyhow::anyhow!("UpdateFailed: Failed to fetch u: no route")) }
+            })
+            .await;
+        assert_eq!(
+            result.unwrap().unwrap_err().to_string(),
+            "UpdateFailed: Failed to fetch u: no route"
+        );
+        assert_eq!(attempts.get(), 5);
+        assert_eq!(started.elapsed().as_secs(), 30 + 60 + 120 + 300);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_failed_fetch_is_retried() {
+        for refusal in [
+            "UpdateFailed: Hash mismatch for x.raw: expected a, got b",
+            "RuntimeRejected: R2",
+            "RebootPending: rt-9",
+            "org.avocado.Runtimes.UpdateFailed: OS update failed: runtime r1 is in its health trial",
+        ] {
+            let attempts = std::cell::Cell::new(0);
+            gate()
+                .with_retry(|| {
+                    attempts.set(attempts.get() + 1);
+                    async move { Err::<(), _>(anyhow::anyhow!(refusal)) }
+                })
+                .await;
+            assert_eq!(attempts.get(), 1, "{refusal}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_nudge_ends_the_wait_so_the_next_pass_runs_at_once() {
+        let gate = gate();
+        let started = tokio::time::Instant::now();
+        let (result, ()) = tokio::join!(
+            gate.with_retry(|| async { Err::<(), _>(anyhow::anyhow!("Failed to fetch u: x")) }),
+            async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                gate.nudge();
+            }
+        );
+        assert!(result.is_none());
+        assert_eq!(started.elapsed().as_secs(), 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_retry_wait_is_not_applying_but_keeps_the_slot() {
+        let gate = gate();
+        let slot = gate.nudge().unwrap();
+        let attempts = &std::cell::Cell::new(0);
+        tokio::join!(
+            gate.drain(slot, || async move {
+                gate.with_retry(|| {
+                    attempts.set(attempts.get() + 1);
+                    let first = attempts.get() == 1;
+                    async move {
+                        assert!(gate.applying(), "an attempt is applying");
+                        if first {
+                            anyhow::bail!("Failed to fetch u: x");
+                        }
+                        Ok(())
+                    }
+                })
+                .await;
+                assert!(gate.applying(), "the pass still records the result");
+            }),
+            async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                assert!(!gate.applying(), "the wait is not applying");
+                assert!(gate.claim().is_none(), "the slot stays taken");
+            }
+        );
+        assert_eq!(attempts.get(), 2);
+        assert!(!gate.applying(), "nothing runs after the drain");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_update_arriving_in_the_wait_is_applying_at_once() {
+        let gate = gate();
+        let slot = gate.nudge().unwrap();
+        let attempts = &std::cell::Cell::new(0);
+        let started = tokio::time::Instant::now();
+        tokio::join!(
+            gate.drain(slot, || async move {
+                gate.with_retry(|| {
+                    attempts.set(attempts.get() + 1);
+                    let first = attempts.get() == 1;
+                    async move {
+                        assert!(gate.applying(), "attempt {}", attempts.get());
+                        if first {
+                            anyhow::bail!("Failed to fetch u: x");
+                        }
+                        Ok(())
+                    }
+                })
+                .await;
+            }),
+            async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                assert!(gate.nudge().is_none(), "no second update beside the first");
+            }
+        );
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(started.elapsed().as_secs(), 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_nudge_already_served_does_not_skip_the_wait() {
+        let gate = gate();
+        // What drain does for a nudge: record it, then take it for this pass.
+        drop(gate.nudge());
+        gate.requested.store(false, Ordering::SeqCst);
+        let attempts = std::cell::Cell::new(0);
+        let started = tokio::time::Instant::now();
+        gate.with_retry(|| {
+            attempts.set(attempts.get() + 1);
+            let first = attempts.get() == 1;
+            async move {
+                if first {
+                    anyhow::bail!("Failed to fetch u: x");
+                }
+                Ok(())
+            }
+        })
+        .await;
+        assert_eq!(started.elapsed().as_secs(), 30);
     }
 
     #[tokio::test]
