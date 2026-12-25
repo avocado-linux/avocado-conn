@@ -6,6 +6,11 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+/// Longest `reason` sent. It can hold a tool's whole stderr and goes out on
+/// every connection, and an event over the MQTT packet limit ends the
+/// connection each time.
+const MAX_REASON_CHARS: usize = 1024;
+
 /// The last recorded outcome, limited to what the event carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
@@ -93,8 +98,12 @@ impl Record {
             "recorded_at": self.recorded_at,
         });
         let obj = event.as_object_mut().expect("event is an object");
+        let reason = self
+            .reason
+            .as_ref()
+            .map(|r| r.chars().take(MAX_REASON_CHARS).collect());
         for (key, value) in [
-            ("reason", &self.reason),
+            ("reason", &reason),
             ("previous_runtime_id", &self.previous_runtime_id),
             ("kind", &self.kind),
         ] {
@@ -174,6 +183,24 @@ mod tests {
         assert!(!obj.contains_key("reason"));
         assert!(!obj.contains_key("previous_runtime_id"));
         assert!(!obj.contains_key("kind"));
+    }
+
+    fn event_reason(reason: &str) -> Value {
+        let mut record = parse_status(ROLLED_BACK).unwrap().record.unwrap();
+        record.reason = Some(reason.to_string());
+        record.event()["reason"].clone()
+    }
+
+    #[test]
+    fn outcome_event_a_long_reason_is_cut_to_1024_characters() {
+        // Two bytes each, so a cut that counts bytes gives another length.
+        assert_eq!(event_reason(&"é".repeat(1025)), json!("é".repeat(1024)));
+    }
+
+    #[test]
+    fn outcome_event_a_reason_of_1024_characters_is_sent_whole() {
+        let reason = format!("{}z", "é".repeat(1023));
+        assert_eq!(event_reason(&reason), json!(reason));
     }
 
     #[test]
