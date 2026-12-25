@@ -2206,7 +2206,8 @@ mod tests {
     async fn outcome_state_connect_queues_a_changed_trial_then_the_event() {
         let _guard = STUB_LOCK.lock().await;
         let (dir, bin) = stub_avocadoctl("connect", TRIAL_STATUS);
-        let state = shared_with(None);
+        // An earlier trial was cached; another one started while offline.
+        let state = shared_with(Some(trial("R1", "u-2")));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let (shadow, _guard) = connect_outcome(
             &state,
@@ -2215,7 +2216,10 @@ mod tests {
             |t| serde_json::json!({"type": "shadow", "trial": t.map(|t| t.update_id.clone())}),
         )
         .await;
-        assert_eq!(shadow, serde_json::json!({"type": "shadow", "trial": null}));
+        assert_eq!(
+            shadow,
+            serde_json::json!({"type": "shadow", "trial": "u-2"})
+        );
         let mut next = async || {
             let m = tokio::time::timeout(Duration::from_secs(5), rx.recv())
                 .await
@@ -2228,6 +2232,81 @@ mod tests {
             serde_json::json!({"type": "shadow", "trial": "u-3"})
         );
         assert_eq!(next().await["type"], "update_outcome");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Accept one MQTT client on `listener` and return the first `count`
+    /// messages it publishes on `topic`.
+    async fn broker_messages(
+        listener: tokio::net::TcpListener,
+        topic: &str,
+        count: usize,
+    ) -> Vec<serde_json::Value> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let mut buf = Default::default();
+        let mut messages = Vec::new();
+        while messages.len() < count {
+            match Packet::read(&mut buf, MAX_PACKET) {
+                // CONNACK: no session present, accepted.
+                Ok(Packet::Connect(_)) => conn.write_all(&[0x20, 2, 0, 0]).await.unwrap(),
+                Ok(Packet::Publish(p)) if p.topic == topic => {
+                    messages.push(serde_json::from_slice(&p.payload).unwrap());
+                }
+                Ok(_) => {}
+                Err(rumqttc::Error::InsufficientBytes(_)) => {
+                    assert_ne!(conn.read_buf(&mut buf).await.unwrap(), 0, "client left");
+                }
+                Err(e) => panic!("bad packet: {e}"),
+            }
+        }
+        messages
+    }
+
+    #[tokio::test]
+    async fn outcome_state_the_first_shadow_of_a_new_process_carries_the_trial() {
+        let _guard = STUB_LOCK.lock().await;
+        let (dir, bin) = stub_avocadoctl("start", TRIAL_STATUS);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let missing = dir.join("missing.sock").to_string_lossy().to_string();
+        let agent = tokio::spawn(crate::agent::run(
+            MqttConfig {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+                username: "dev-1".into(),
+                password: "p".into(),
+                client_id: "dev-1".into(),
+                tls: Some(false),
+            },
+            Default::default(),
+            TunnelConfig {
+                rat_socket_path: missing.clone(),
+                ..Default::default()
+            },
+            String::new(),
+            None,
+            None,
+            None,
+            missing,
+            bin.to_str().unwrap().into(),
+            None,
+        ));
+        let sent = tokio::time::timeout(
+            Duration::from_secs(20),
+            broker_messages(listener, "event/dev-1", 2),
+        )
+        .await
+        .expect("two events in time");
+        agent.abort();
+        assert_eq!(sent[0]["type"], "shadow");
+        assert_eq!(
+            sent[0]["trial"],
+            serde_json::json!({"runtime_id": "R2", "update_id": "u-3"})
+        );
+        assert_eq!(
+            sent[1]["type"], "update_outcome",
+            "no second shadow for a trial the first one named"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

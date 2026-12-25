@@ -144,6 +144,9 @@ pub async fn run(
     // What the device last reported about its update outcome, shared by every
     // task that publishes a shadow or an outcome and kept across reconnects.
     let outcome = mqtt::SharedOutcome::default();
+    // Read the trial before anything can publish a shadow: conn restarts on
+    // the updates that open a trial, and a shadow without one says it is over.
+    mqtt::refresh_trial(&outcome, &avocadoctl_bin).await;
 
     // Optional local handler bridge; None leaves message handling unchanged.
     // Its events get their own bounded queue so a chatty handler can't grow
