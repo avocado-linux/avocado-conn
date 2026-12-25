@@ -760,11 +760,33 @@ async fn handle_server_message(
     }
 }
 
+/// How long one varlink read from avocadoctl may take before it counts as
+/// unavailable.
+const VARLINK_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Run one varlink read, giving up after `VARLINK_READ_TIMEOUT`.
+async fn bounded_read<T>(
+    what: &str,
+    read: impl std::future::Future<Output = Option<T>>,
+) -> Option<T> {
+    match tokio::time::timeout(VARLINK_READ_TIMEOUT, read).await {
+        Ok(value) => value,
+        Err(_) => {
+            warn!("varlink {what}: avocadoctl did not answer in time");
+            None
+        }
+    }
+}
+
 /// Query the device's root.json version via avocadoctl's varlink Show method.
 ///
 /// Returns `Some(version)` if root.json exists, `None` if unavailable.
 /// Best-effort — failures are logged but don't prevent startup.
 pub async fn varlink_get_root_version(socket_addr: &str) -> Option<u64> {
+    bounded_read("root version", read_root_version(socket_addr)).await
+}
+
+async fn read_root_version(socket_addr: &str) -> Option<u64> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let path = socket_addr.strip_prefix("unix:").unwrap_or(socket_addr);
@@ -849,6 +871,10 @@ fn parse_runtime_listing(resp: &serde_json::Value) -> Option<RuntimeState> {
 /// Returns `None` if unavailable. Best-effort — failures are logged but don't
 /// prevent startup.
 pub async fn varlink_get_runtime_state(socket_addr: &str) -> Option<RuntimeState> {
+    bounded_read("active runtime", read_runtime_state(socket_addr)).await
+}
+
+async fn read_runtime_state(socket_addr: &str) -> Option<RuntimeState> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let path = socket_addr.strip_prefix("unix:").unwrap_or(socket_addr);

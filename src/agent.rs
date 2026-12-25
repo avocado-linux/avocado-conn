@@ -570,6 +570,51 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn outcome_agent_a_hung_varlink_socket_does_not_hold_back_the_event() {
+        let dir = std::env::temp_dir().join(format!("conn-varlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("avocadoctl.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        // Accept and hold every connection without ever answering.
+        let hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                held.push(listener.accept().await.unwrap());
+            }
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let state = mqtt::SharedOutcome::default();
+        state.lock().unwrap().trial = Some(trial("R2", "u-3"));
+        let socket = sock.to_string_lossy().to_string();
+        let handle = tokio::spawn(outcome_loop(
+            Duration::from_secs(OUTCOME_CHECK_SECS),
+            state,
+            tx,
+            || async { seen(Some(event("u-3")), None) },
+            move |trial: Option<Trial>| {
+                let socket = socket.clone();
+                async move { current_shadow(false, 30, &socket, None, trial.as_ref()).await }
+            },
+        ));
+        let mut next = async || {
+            let m = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+                .await
+                .expect("published although the socket hangs")
+                .expect("channel open");
+            serde_json::from_str::<serde_json::Value>(&m).unwrap()
+        };
+        assert_eq!(
+            next().await,
+            serde_json::json!({"type": "shadow", "tunnels": false, "keepalive_secs": 30})
+        );
+        assert_eq!(next().await, event("u-3"));
+        handle.abort();
+        hold.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn outcome_agent_no_check_runs_before_or_after_the_connection() {
         let checks = Arc::new(AtomicUsize::new(0));
         let counter = checks.clone();
