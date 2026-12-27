@@ -73,6 +73,11 @@ impl UpdateGate {
     }
 }
 
+/// True while conn is applying a runtime update.
+pub(crate) fn update_running() -> bool {
+    UPDATES.in_flight.load(Ordering::SeqCst)
+}
+
 /// Held while updates run; releases the slot on drop, including on a panic,
 /// so a failed update can never disable updates for the process lifetime.
 struct UpdateSlot(&'static UpdateGate);
@@ -120,6 +125,14 @@ fn tunnel_ack_and_configure(tunnel_id: &str, prep: &TunnelPrep, cfg: &TunnelConf
 /// a ceiling, not an allocation; steady-state memory is unchanged.
 pub(crate) const MAX_PACKET: usize = 1 << 20;
 
+/// How often the connection loop checks for a data frame past
+/// `publish::ACK_DEADLINE`.
+const ACK_CHECK: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(5)
+};
+
 #[allow(clippy::too_many_arguments)]
 pub async fn connect_and_run(
     cfg: &MqttConfig,
@@ -137,6 +150,7 @@ pub async fn connect_and_run(
     runtime: Option<RuntimeConfig>,
     avocadoctl_socket: &str,
     local_handler: Option<&tokio::sync::mpsc::Sender<String>>,
+    extensions: &mut crate::extensions::Extensions,
 ) -> Result<()> {
     // Read root version from avocadoctl (best-effort, don't fail if unavailable)
     let root_version = varlink_get_root_version(avocadoctl_socket).await;
@@ -194,6 +208,7 @@ pub async fn connect_and_run(
     }
 
     let (client, mut eventloop) = AsyncClient::new(options, 64);
+    let (client, mut acks) = crate::publish::Publisher::new(client);
 
     // Poll the eventloop in a background task: rumqttc requires continuous polling
     // to process both outgoing publishes and incoming packets.
@@ -206,6 +221,9 @@ pub async fn connect_and_run(
     let el_task = tokio::spawn(async move {
         loop {
             let result = eventloop.poll().await;
+            if let Ok(event) = &result {
+                acks.on_event(event);
+            }
             let is_err = result.is_err();
             // Forward only what the loop acts on. Forwarding every publish's
             // Outgoing/PubAck events let a burst fill evt_tx while the loop
@@ -225,6 +243,14 @@ pub async fn connect_and_run(
     info!(host = %cfg.host, port = cfg.port, tls = use_tls, client_id = %cfg.client_id, "connecting to MQTT...");
 
     let mut pending: HashMap<String, TunnelPrep> = HashMap::new();
+    // An extension data frame that waits for room in the data window.
+    let mut data: Option<crate::extensions::Frame> = None;
+    // An extension or local handler event that waits for room in the data
+    // window. Events share the window with data, so conn's own messages
+    // wait behind at most one window of extension traffic.
+    let mut handler_event: Option<String> = None;
+    let window = client.window();
+    let mut ack_check = tokio::time::interval(ACK_CHECK);
 
     loop {
         tokio::select! {
@@ -239,18 +265,20 @@ pub async fn connect_and_run(
                         client.subscribe(&cmd_topic, QoS::AtLeastOnce).await?;
                         // Publish online presence.
                         client
-                            .publish(&presence_topic, QoS::AtMostOnce, false, [0x01u8])
+                            .publish(&presence_topic, QoS::AtMostOnce, [0x01u8])
                             .await?;
                         // Send device shadow: capabilities + config + runtime + tuf reported on every connect.
                         let shadow = crate::shadow::build_shadow(
                             rat_available.load(Ordering::Relaxed),
                             keepalive_secs,
+                            &extensions.keys().borrow(),
                             runtime.as_ref(),
                             root_version,
                         );
                         client
-                            .publish(&event_topic, QoS::AtLeastOnce, false, shadow.to_string())
+                            .publish(&event_topic, QoS::AtLeastOnce, shadow.to_string())
                             .await?;
+                        extensions.set_connected(true);
                         info!(topic = %cmd_topic, "MQTT subscribed");
                     }
                     Some(Ok(Event::Incoming(Packet::Publish(publish)))) => {
@@ -276,11 +304,12 @@ pub async fn connect_and_run(
                             outbox_tx,
                             keepalive_secs,
                             local_handler,
+                            extensions,
                         )
                         .await;
                         for reply in replies {
                             if let Err(e) = client
-                                .publish(&event_topic, QoS::AtLeastOnce, false, reply)
+                                .publish(&event_topic, QoS::AtLeastOnce, reply)
                                 .await
                             {
                                 error!("failed to publish reply: {e}");
@@ -300,11 +329,17 @@ pub async fn connect_and_run(
                     }
                 }
             }
-            Some(event) = handler_events.recv() => {
-                if let Err(e) = client
-                    .publish(&event_topic, QoS::AtLeastOnce, false, event)
-                    .await
-                {
+            Some(event) = handler_events.recv(), if handler_event.is_none() => {
+                handler_event = Some(event);
+            }
+            permit = window.clone().acquire_many_owned(
+                handler_event.as_ref().map_or(0, |e| crate::publish::event_cost(e.len()))
+            ), if handler_event.is_some() => {
+                let (Some(event), Ok(window)) = (handler_event.take(), permit) else {
+                    continue;
+                };
+                let held = crate::publish::Held::event(window);
+                if let Err(e) = client.publish_held(&event_topic, event, held).await {
                     error!("failed to publish local handler event: {e}");
                     el_task.abort();
                     bail!("handler event publish failed: {e}");
@@ -312,7 +347,7 @@ pub async fn connect_and_run(
             }
             Some(queued) = outbox.recv() => {
                 if let Err(e) = client
-                    .publish(&event_topic, QoS::AtLeastOnce, false, queued)
+                    .publish(&event_topic, QoS::AtLeastOnce, queued)
                     .await
                 {
                     error!("failed to publish outbox message: {e}");
@@ -320,12 +355,48 @@ pub async fn connect_and_run(
                     bail!("outbox publish failed: {e}");
                 }
             }
+            // Extension data goes last: only when conn's own queues are empty.
+            // A frame is published only when it fits in the data window, and
+            // its permits stay held until its PUBACK. The publish never
+            // waits: when rumqttc's queue is full, the frame is dropped (the
+            // extension sends it again after its ack timeout). Data can still
+            // end the session in two cases: a frame with no PUBACK after
+            // `publish::ACK_DEADLINE`, and a link too slow to take a full
+            // window in rumqttc's 5 s flush timeout (see
+            // docs/extension-sockets.md).
+            Some(frame) = extensions.next_data(), if data.is_none() && handler_event.is_none() && outbox.is_empty() && handler_events.is_empty() => {
+                data = Some(frame);
+            }
+            permit = window.clone().acquire_many_owned(
+                data.as_ref().map_or(0, |f| crate::publish::window_cost(f.payload.len()))
+            ), if data.is_some() && handler_event.is_none() && outbox.is_empty() && handler_events.is_empty() => {
+                let (Some(frame), Ok(window)) = (data.take(), permit) else {
+                    continue;
+                };
+                if !extensions.still_allowed(&frame) {
+                    continue;
+                }
+                let topic = format!("data/{device_id}/{}", frame.extension);
+                let held = crate::publish::Held::new(frame.budget, window);
+                if !client.try_publish_data(&topic, frame.payload, held) {
+                    warn!(extension = %frame.extension, "MQTT request queue full, extension data frame dropped");
+                }
+            }
+            _ = ack_check.tick() => {
+                if let Some(age) = client.oldest_unacked()
+                    && age >= crate::publish::ACK_DEADLINE
+                {
+                    error!(?age, "no PUBACK for extension data or an event, ending the MQTT session");
+                    el_task.abort();
+                    bail!("no PUBACK for extension data or an event in {age:?}");
+                }
+            }
             _ = shutdown.changed() => {
                 info!("graceful shutdown: draining outbox and disconnecting MQTT");
                 // Drain tunnel_close notifications queued by shutdown_tunnels.
                 while let Ok(msg) = outbox.try_recv() {
                     if let Err(e) = client
-                        .publish(&event_topic, QoS::AtLeastOnce, false, msg)
+                        .publish(&event_topic, QoS::AtLeastOnce, msg)
                         .await
                     {
                         warn!("failed to flush outbox during shutdown: {e}");
@@ -334,7 +405,7 @@ pub async fn connect_and_run(
                 }
                 // Publish offline presence explicitly (clean disconnect won't trigger LWT).
                 let _ = client
-                    .publish(&presence_topic, QoS::AtMostOnce, false, [0x00u8])
+                    .publish(&presence_topic, QoS::AtMostOnce, [0x00u8])
                     .await;
                 let _ = client.disconnect().await;
                 el_task.abort();
@@ -457,6 +528,7 @@ async fn handle_server_message(
     outbox_tx: &tokio::sync::mpsc::UnboundedSender<String>,
     keepalive_secs: u64,
     local_handler: Option<&tokio::sync::mpsc::Sender<String>>,
+    extensions: &crate::extensions::Extensions,
 ) -> Vec<String> {
     let msg: serde_json::Value = match serde_json::from_str(text) {
         Ok(m) => m,
@@ -491,10 +563,12 @@ async fn handle_server_message(
                 let runtime_clone = _runtime.clone();
                 let keepalive = keepalive_secs;
                 let rat = rat_available.clone();
+                let keys = extensions.keys();
                 tokio::spawn(UPDATES.drain(slot, move || {
                     let (socket, tuf, jwt, artifacts) =
                         (socket.clone(), tuf.clone(), jwt.clone(), artifacts.clone());
                     let (tx, runtime_clone, rat) = (tx.clone(), runtime_clone.clone(), rat.clone());
+                    let keys = keys.clone();
                     async move {
                     let event = match varlink_add_from_url(&socket, &tuf, &jwt, Some(&artifacts))
                         .await
@@ -502,10 +576,12 @@ async fn handle_server_message(
                         Ok(()) => {
                             info!("runtime update applied successfully");
                             // Re-read root version and active runtime after update, send updated shadow
+                            let extension_keys = keys.borrow().clone();
                             let shadow = crate::shadow::current_shadow(
                                 &socket,
                                 rat.load(Ordering::Relaxed),
                                 keepalive,
+                                &extension_keys,
                                 runtime_clone.as_ref(),
                             )
                             .await;
@@ -687,11 +763,18 @@ async fn handle_server_message(
             vec![]
         }
 
-        // Not ours: hand it to the local handler, if one is configured.
+        // Not ours: hand it to its extension, else to the local handler, if
+        // one is configured.
         Some(ty) => {
-            if let Some(tx) = local_handler
-                && tx.try_send(msg.to_string()).is_err()
-            {
+            if extensions.route(&msg) {
+                return vec![];
+            }
+            let Some(tx) = local_handler else {
+                // No one else can answer: fail an extension command now so
+                // Connect does not wait for it to expire.
+                return crate::extensions::unavailable(&msg).into_iter().collect();
+            };
+            if tx.try_send(msg.to_string()).is_err() {
                 warn!(ty, "local handler queue full or closed, message dropped");
             }
             vec![]
@@ -1006,6 +1089,14 @@ mod tests {
     }
 
     async fn handle(text: &str, lh: Option<&tokio::sync::mpsc::Sender<String>>) -> Vec<String> {
+        handle_with(text, lh, &crate::extensions::Extensions::idle()).await
+    }
+
+    async fn handle_with(
+        text: &str,
+        lh: Option<&tokio::sync::mpsc::Sender<String>>,
+        extensions: &crate::extensions::Extensions,
+    ) -> Vec<String> {
         let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
         handle_server_message(
             text,
@@ -1022,8 +1113,71 @@ mod tests {
             &out_tx,
             30,
             lh,
+            extensions,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn an_extension_command_without_a_socket_or_handler_fails_at_once() {
+        let msg = r#"{"type":"command","id":"c1","command":"logging.boots"}"#;
+        let replies = handle(msg, None).await;
+        assert_eq!(replies.len(), 1);
+        let reply: serde_json::Value = serde_json::from_str(&replies[0]).unwrap();
+        assert_eq!(reply["type"], "command_result");
+        assert_eq!(reply["id"], "c1");
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["error"], "extension_unavailable");
+        // With a local handler, the command goes to it as before.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        assert!(handle(msg, Some(&tx)).await.is_empty());
+        assert!(rx.try_recv().is_ok());
+        // Other messages without a handler are still ignored.
+        assert!(
+            handle(
+                r#"{"type":"command","id":"c2","command":"provision"}"#,
+                None
+            )
+            .await
+            .is_empty()
+        );
+        assert!(
+            handle(r#"{"type":"data_ack","extension":"logging"}"#, None)
+                .await
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn extension_messages_go_to_their_extension_and_the_rest_to_the_local_handler() {
+        let extensions = crate::extensions::Extensions::idle();
+        let (extension_tx, mut extension_rx) = tokio::sync::mpsc::channel(4);
+        extensions.insert_route("observability", extension_tx);
+        let (lh_tx, mut lh_rx) = tokio::sync::mpsc::channel(4);
+
+        for msg in [
+            r#"{"type":"command","id":"1","command":"observability.send_now"}"#,
+            r#"{"type":"data_ack","extension":"observability","frame_id":"f"}"#,
+        ] {
+            assert!(handle_with(msg, Some(&lh_tx), &extensions).await.is_empty());
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&extension_rx.try_recv().unwrap())
+                    .unwrap(),
+                serde_json::from_str::<serde_json::Value>(msg).unwrap()
+            );
+            assert!(lh_rx.try_recv().is_err());
+        }
+        // No socket for the extension, or no extension prefix: the local
+        // handler, as before.
+        for msg in [
+            r#"{"type":"command","id":"2","command":"logging.boots"}"#,
+            r#"{"type":"command","id":"3","command":"provision"}"#,
+            r#"{"type":"data_ack","extension":"logging","frame_id":"f"}"#,
+        ] {
+            handle_with(msg, Some(&lh_tx), &extensions).await;
+            assert!(lh_rx.try_recv().is_ok(), "{msg}");
+            assert!(extension_rx.try_recv().is_err());
+        }
     }
 
     #[tokio::test]
@@ -1088,6 +1242,7 @@ mod tests {
             &out_tx,
             30,
             None,
+            &crate::extensions::Extensions::idle(),
         )
         .await;
         assert_eq!(replies.len(), 2, "{replies:?}");
@@ -1145,6 +1300,7 @@ mod tests {
             &out_tx,
             30,
             None,
+            &crate::extensions::Extensions::idle(),
         )
         .await;
         assert_eq!(replies.len(), 1);
@@ -1291,5 +1447,460 @@ mod tests {
             msg.get("tunnel_prn").is_none(),
             "server does not read tunnel_prn; it must not be the lookup key"
         );
+    }
+
+    // --- A fake broker for the data path ---
+
+    #[derive(Default)]
+    struct Seen {
+        /// Data publishes the broker read.
+        data: usize,
+        /// The topic of each data publish.
+        data_topics: Vec<String>,
+        /// Event payloads, with the time the broker read them.
+        events: Vec<(std::time::Instant, String)>,
+    }
+
+    struct Broker {
+        port: u16,
+        seen: Arc<Mutex<Seen>>,
+        to_device: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        /// Packet ids of data publishes not acknowledged yet, while data
+        /// acks are off (`None` once they are on).
+        held_acks: Arc<Mutex<Option<Vec<[u8; 2]>>>>,
+    }
+
+    impl Broker {
+        /// Acknowledge the data publishes held so far, and all later ones.
+        fn release_data_acks(&self) {
+            for [hi, lo] in self.held_acks.lock().unwrap().take().unwrap_or_default() {
+                let _ = self.to_device.send(vec![0x40, 2, hi, lo]);
+            }
+        }
+    }
+
+    fn remaining_length(mut n: usize, out: &mut Vec<u8>) {
+        loop {
+            let mut b = (n % 128) as u8;
+            n /= 128;
+            if n > 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if n == 0 {
+                return;
+            }
+        }
+    }
+
+    /// One whole packet at the start of `buf`: (first byte, body, length).
+    fn packet(buf: &[u8]) -> Option<(u8, &[u8], usize)> {
+        let (mut len, mut mult, mut i) = (0usize, 1usize, 1usize);
+        loop {
+            let b = *buf.get(i)?;
+            len += (b & 0x7f) as usize * mult;
+            mult *= 128;
+            i += 1;
+            if b & 0x80 == 0 {
+                break;
+            }
+        }
+        let body = buf.get(i..i + len)?;
+        Some((buf[0], body, i + len))
+    }
+
+    /// A QoS 0 publish from the broker.
+    fn publish0(topic: &str, payload: &str) -> Vec<u8> {
+        let mut out = vec![0x30];
+        remaining_length(2 + topic.len() + payload.len(), &mut out);
+        out.extend_from_slice(&(topic.len() as u16).to_be_bytes());
+        out.extend_from_slice(topic.as_bytes());
+        out.extend_from_slice(payload.as_bytes());
+        out
+    }
+
+    /// A minimal MQTT 3.1.1 broker for one client. It reads at most `rate`
+    /// bytes each second (`None`: no limit). It sends PUBACK for data
+    /// publishes only when `ack_data`. Events always get a PUBACK.
+    async fn fake_broker(rate: Option<usize>, ack_data: bool) -> Broker {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let (to_device, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let tx = to_device.clone();
+        let seen2 = seen.clone();
+        let held_acks = Arc::new(Mutex::new((!ack_data).then(Vec::new)));
+        let held2 = held_acks.clone();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (mut rd, mut wr) = stream.into_split();
+            tokio::spawn(async move {
+                while let Some(b) = out_rx.recv().await {
+                    if wr.write_all(&b).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            let mut buf = Vec::new();
+            let mut chunk = vec![0u8; 16 << 10];
+            loop {
+                let n = match rd.read(&mut chunk).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => n,
+                };
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(rate) = rate {
+                    tokio::time::sleep(Duration::from_secs_f64(n as f64 / rate as f64)).await;
+                }
+                while let Some((head, body, used)) = packet(&buf) {
+                    match head >> 4 {
+                        1 => drop(tx.send(vec![0x20, 2, 0, 0])),
+                        8 => drop(tx.send(vec![0x90, 3, body[0], body[1], 1])),
+                        12 => drop(tx.send(vec![0xd0, 0])),
+                        3 => {
+                            let qos = (head >> 1) & 3;
+                            let tlen = u16::from_be_bytes([body[0], body[1]]) as usize;
+                            let topic = std::str::from_utf8(&body[2..2 + tlen]).unwrap();
+                            let mut at = 2 + tlen;
+                            let pkid = (qos > 0).then(|| {
+                                at += 2;
+                                [body[at - 2], body[at - 1]]
+                            });
+                            let data = topic.starts_with("data/");
+                            {
+                                let mut seen = seen2.lock().unwrap();
+                                if data {
+                                    seen.data += 1;
+                                    seen.data_topics.push(topic.to_string());
+                                } else if topic.starts_with("event/") {
+                                    let text = String::from_utf8_lossy(&body[at..]).into_owned();
+                                    seen.events.push((std::time::Instant::now(), text));
+                                }
+                            }
+                            if let Some([hi, lo]) = pkid {
+                                let mut held = held2.lock().unwrap();
+                                match held.as_mut() {
+                                    Some(held) if data => held.push([hi, lo]),
+                                    _ => drop(tx.send(vec![0x40, 2, hi, lo])),
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    buf.drain(..used);
+                }
+            }
+        });
+        Broker {
+            port,
+            seen,
+            to_device,
+            held_acks,
+        }
+    }
+
+    /// Run `connect_and_run` against the broker, with one extension
+    /// (`logging`) in a test socket directory. It connects once conn found
+    /// the socket. Returns the session task, the extension's listener and
+    /// the directory (with the update marker at `pending-update.json`).
+    fn device(
+        port: u16,
+        tag: &str,
+    ) -> (
+        tokio::task::JoinHandle<Result<()>>,
+        tokio::net::UnixListener,
+        std::path::PathBuf,
+    ) {
+        let dir = std::env::temp_dir().join(format!("conn-broker-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = tokio::net::UnixListener::bind(dir.join("logging.sock")).unwrap();
+        let ext_dir = dir.clone();
+        let task = tokio::spawn(async move {
+            let (events_tx, mut events_rx) =
+                tokio::sync::mpsc::channel(crate::local_handler::EVENTS);
+            let mut extensions =
+                crate::extensions::Extensions::start_for_test(ext_dir, "dev-1", events_tx);
+            let mut keys = extensions.keys();
+            while keys.borrow_and_update().is_empty() {
+                tokio::time::timeout(Duration::from_secs(5), keys.changed())
+                    .await
+                    .expect("socket found")
+                    .unwrap();
+            }
+            let (outbox_tx, mut outbox_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (_shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+            let cfg = MqttConfig {
+                host: "127.0.0.1".into(),
+                port,
+                username: "dev-1".into(),
+                password: "x".into(),
+                client_id: "dev-1".into(),
+                tls: Some(false),
+            };
+            connect_and_run(
+                &cfg,
+                30,
+                TunnelConfig::default(),
+                Arc::new(Mutex::new(HashMap::new())),
+                &mut outbox_rx,
+                &mut events_rx,
+                &outbox_tx,
+                &mut shutdown_rx,
+                Arc::new(AtomicBool::new(false)),
+                "",
+                None,
+                None,
+                None,
+                "/nonexistent.sock",
+                None,
+                &mut extensions,
+            )
+            .await
+        });
+        (task, listener, dir)
+    }
+
+    /// The extension sends the largest data frames as fast as conn reads
+    /// them. Returns the count of frames conn took from the socket.
+    fn flood(listener: tokio::net::UnixListener) -> Arc<std::sync::atomic::AtomicUsize> {
+        let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = taken.clone();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let len = crate::extensions::MAX_FRAME;
+            let mut frame = vec![2u8];
+            frame.extend_from_slice(&(len as u32).to_be_bytes());
+            frame.resize(5 + len, 0xab);
+            while s.write_all(&frame).await.is_ok() {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        taken
+    }
+
+    /// Send a command that conn answers at once (no socket for `nosuch`, no
+    /// local handler), and return the time conn's answer reached the broker.
+    async fn round_trip(broker: &Broker, id: &str) -> Duration {
+        let sent = std::time::Instant::now();
+        let cmd = serde_json::json!({"type":"command","id":id,"command":"nosuch.x"});
+        broker
+            .to_device
+            .send(publish0("cmd/dev-1", &cmd.to_string()))
+            .unwrap();
+        for _ in 0..1000 {
+            let found = broker
+                .seen
+                .lock()
+                .unwrap()
+                .events
+                .iter()
+                .find_map(|(at, text)| {
+                    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+                    (v["id"] == id && v["error"] == "extension_unavailable").then_some(*at)
+                });
+            if let Some(at) = found {
+                return at - sent;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no answer for {id}");
+    }
+
+    /// Read one control frame from conn on an extension socket.
+    async fn control(s: &mut UnixStream) -> serde_json::Value {
+        use tokio::io::AsyncReadExt;
+        let mut head = [0u8; 5];
+        s.read_exact(&mut head).await.unwrap();
+        assert_eq!(head[0], 1);
+        let mut buf = vec![0u8; u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize];
+        s.read_exact(&mut buf).await.unwrap();
+        serde_json::from_slice(&buf).unwrap()
+    }
+
+    /// Wait up to 5 s for `check` on what the broker saw.
+    async fn wait_for(broker: &Broker, what: &str, check: impl Fn(&Seen) -> bool) {
+        for _ in 0..500 {
+            if check(&broker.seen.lock().unwrap()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("broker did not see {what}");
+    }
+
+    #[tokio::test]
+    async fn extension_state_shadow_and_data_reach_the_broker() {
+        let broker = fake_broker(None, true).await;
+        let (session, listener, dir) = device(broker.port, "wire");
+        let (mut s, _) = listener.accept().await.unwrap();
+        // The extension learns that MQTT is up.
+        let connected = tokio::time::timeout(Duration::from_secs(5), async {
+            while control(&mut s).await["connected"] != true {}
+        })
+        .await;
+        assert!(connected.is_ok(), "no conn_state with connected true");
+        // The connect shadow lists the extension.
+        wait_for(&broker, "a shadow with extensions", |seen| {
+            seen.events.iter().any(|(_, text)| {
+                let v: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+                v["type"] == "shadow" && v["extensions"] == serde_json::json!(["logging"])
+            })
+        })
+        .await;
+        // More than one window of full-size frames gets through, all on the
+        // extension's topic.
+        let len = crate::extensions::MAX_FRAME;
+        let mut frame = vec![2u8];
+        frame.extend_from_slice(&(len as u32).to_be_bytes());
+        frame.resize(5 + len, 0xab);
+        for _ in 0..3 {
+            s.write_all(&frame).await.unwrap();
+        }
+        wait_for(&broker, "3 data frames", |seen| seen.data == 3).await;
+        assert_eq!(
+            broker.seen.lock().unwrap().data_topics,
+            ["data/dev-1/logging"; 3]
+        );
+        assert!(!session.is_finished(), "session ended: {:?}", session.await);
+        session.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_frame_waiting_for_the_window_is_dropped_when_an_update_starts() {
+        let broker = fake_broker(None, false).await;
+        let (session, listener, dir) = device(broker.port, "waitupd");
+        let (mut s, _) = listener.accept().await.unwrap();
+        // A full-size frame fills the window. The next one waits for it.
+        let len = crate::extensions::MAX_FRAME;
+        let mut frame = vec![2u8];
+        frame.extend_from_slice(&(len as u32).to_be_bytes());
+        frame.resize(5 + len, 0xab);
+        s.write_all(&frame).await.unwrap();
+        wait_for(&broker, "the first frame", |seen| seen.data == 1).await;
+        s.write_all(&[2, 0, 0, 0, 1, b'x']).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        std::fs::write(
+            dir.join("pending-update.json"),
+            crate::extensions::tests::TRIAL,
+        )
+        .unwrap();
+        broker.release_data_acks();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            broker.seen.lock().unwrap().data,
+            1,
+            "no data during the update"
+        );
+        assert!(!session.is_finished(), "session ended: {:?}", session.await);
+        session.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_slow_broker_keeps_the_session_and_control_flows() {
+        // The broker reads 128 KiB/s. A frame that does not reach the socket
+        // in rumqttc's 5 s flush timeout ends the session.
+        let broker = fake_broker(Some(128 << 10), true).await;
+        let (session, listener, dir) = device(broker.port, "slow");
+        let _taken = flood(listener);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut worst = Duration::ZERO;
+        for i in 0..8 {
+            worst = worst.max(round_trip(&broker, &format!("s{i}")).await);
+            assert!(!session.is_finished(), "session ended: {:?}", session.await);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert!(worst < Duration::from_secs(4), "control waited {worst:?}");
+        assert!(broker.seen.lock().unwrap().data > 0, "data flows");
+        session.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Lee on PR #38: a 256 KiB frame cannot reach the broker in rumqttc's
+    /// 5 s timeout below about 400 kbit/s. At 256 kbit/s (32 KiB/s) the
+    /// session must stay up, and conn's own reply waits behind one window.
+    #[tokio::test]
+    async fn a_256_kbit_link_keeps_the_session_and_control_waits_under_4_s() {
+        let broker = fake_broker(Some(32 << 10), true).await;
+        let (session, listener, dir) = device(broker.port, "cell");
+        let _taken = flood(listener);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut worst = Duration::ZERO;
+        for i in 0..4 {
+            worst = worst.max(round_trip(&broker, &format!("k{i}")).await);
+            assert!(!session.is_finished(), "session ended: {:?}", session.await);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert!(worst < Duration::from_secs(4), "control waited {worst:?}");
+        assert!(broker.seen.lock().unwrap().data > 0, "data flows");
+        session.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn large_control_events_do_not_hold_up_conns_own_messages() {
+        // The broker reads 32 KiB/s (256 kbit/s). The extension sends events
+        // of the largest size as fast as conn reads them.
+        let broker = fake_broker(Some(32 << 10), true).await;
+        let (session, listener, dir) = device(broker.port, "bigctl");
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let pad = "a".repeat(crate::extensions::MAX_FRAME - 64);
+            let ev = serde_json::json!({"type": "logging.x", "pad": pad});
+            let ev = ev.to_string();
+            let mut frame = vec![1u8];
+            frame.extend_from_slice(&(ev.len() as u32).to_be_bytes());
+            frame.extend_from_slice(ev.as_bytes());
+            assert!(ev.len() <= crate::extensions::MAX_FRAME);
+            while s.write_all(&frame).await.is_ok() {}
+        });
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let rtt = round_trip(&broker, "c1").await;
+        assert!(rtt < Duration::from_secs(4), "control waited {rtt:?}");
+        assert!(!session.is_finished(), "session ended: {:?}", session.await);
+        session.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_data_frame_without_a_puback_ends_the_session_at_the_deadline() {
+        let broker = fake_broker(None, false).await;
+        let (session, listener, dir) = device(broker.port, "deadline");
+        let (mut s, _) = listener.accept().await.unwrap();
+        s.write_all(&[2, 0, 0, 0, 1, b'x']).await.unwrap();
+        let ended = tokio::time::timeout(
+            crate::publish::ACK_DEADLINE + Duration::from_secs(3),
+            session,
+        )
+        .await
+        .expect("the session ends")
+        .unwrap();
+        let err = ended.expect_err("an error").to_string();
+        assert!(err.contains("PUBACK"), "{err}");
+        assert_eq!(broker.seen.lock().unwrap().data, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_broker_that_never_acks_data_holds_the_budget_and_control_flows() {
+        let broker = fake_broker(None, false).await;
+        let (session, listener, dir) = device(broker.port, "noack");
+        let taken = flood(listener);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        // One unacknowledged frame of the largest size fills the window.
+        assert_eq!(broker.seen.lock().unwrap().data, 1);
+        // The budget stays held: conn takes the 256 KiB budget, the window,
+        // and what fits in the socket buffer, then stops reading.
+        let budget = crate::extensions::DATA_BYTES / crate::extensions::MAX_FRAME;
+        let n = taken.load(Ordering::Relaxed);
+        assert!(n <= budget + 4, "conn took {n} frames");
+        let rtt = round_trip(&broker, "n1").await;
+        assert!(rtt < Duration::from_secs(1), "control waited {rtt:?}");
+        assert!(!session.is_finished(), "session ended: {:?}", session.await);
+        session.abort();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

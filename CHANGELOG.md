@@ -15,6 +15,35 @@ and the project uses [Semantic Versioning](https://semver.org/).
   `/etc/os-release`, because a configuration extension can replace it.
   Images without that line send no `target`. See
   `docs/device-shadow.md`.
+- Extension sockets: conn connects to each socket in
+  `/run/avocado/extension-sockets/` (scanned at start and every 5 s). It
+  sends `<key>.` commands, matching `data_ack` messages and `conn_state` to the
+  extension, publishes the extension's control events on `event/<id>`, and
+  publishes its data frames unchanged on `data/<id>/<key>`. Data frames are
+  at most 64 KiB, the limit of ext-sdk 0.1.17, so a frame reaches the
+  broker inside the 5 s MQTT timeout on slow cellular links. A command
+  larger than 64 KiB is not sent to the extension and gets
+  `command_too_large`. Data has its own budget (256 KiB for each extension,
+  held until the broker's PUBACK) and a 72 KiB window of unacknowledged data
+  (one frame of the largest size),
+  goes after conn's own messages, never makes conn wait, and is dropped
+  while the new OS is in its health trial or conn applies a runtime update
+  (control frames continue). Extension and `[local_handler]` events share
+  that window, so conn's own messages wait behind at most one window. A
+  data frame or event with no PUBACK in 120 s ends the MQTT session. No
+  config needed. With no sockets, nothing changes. See `docs/extension-sockets.md`.
+- conn accepts an extension socket only when the listening process runs as
+  root (`SO_PEERCRED`). It publishes an extension's `command_*` replies only
+  for commands that it sent to that extension, and answers
+  `extension_unavailable` for each command that it drops before the
+  extension answers.
+- Without `[local_handler]`, a `<key>.` command for an extension with no
+  socket gets `command_result` with `"ok":false` and
+  `"error":"extension_unavailable"` at once, so Connect does not wait for
+  it to expire. With `[local_handler]` configured, nothing changes.
+- The shadow has `"extensions"`: the sorted keys of the extensions with a
+  socket, for example `["logging","observability"]`. conn publishes a new
+  shadow when this set changes.
 
 ## [0.3.0] - 2026-11-16
 

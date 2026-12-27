@@ -5,11 +5,13 @@ use crate::config::RuntimeConfig;
 use crate::mqtt::{varlink_get_active_runtime, varlink_get_root_version};
 use crate::os_release;
 
-/// Build a shadow. The target comes from os-release. A field that has no
-/// value is left out.
+/// Build a shadow. The target comes from os-release. `extensions` are the
+/// sorted keys of the extensions with a socket, and the field is always there
+/// (`[]` with none). Another field that has no value is left out.
 pub fn build_shadow(
     tunnels: bool,
     keepalive_secs: u64,
+    extensions: &[String],
     runtime: Option<&RuntimeConfig>,
     root_version: Option<u64>,
 ) -> serde_json::Value {
@@ -17,6 +19,7 @@ pub fn build_shadow(
         "type": "shadow",
         "tunnels": tunnels,
         "keepalive_secs": keepalive_secs,
+        "extensions": extensions,
     });
     os_release::add_target(&mut shadow, os_release::target());
     if let Some(rt) = runtime {
@@ -36,6 +39,7 @@ pub async fn current_shadow(
     avocadoctl_socket: &str,
     tunnels: bool,
     keepalive_secs: u64,
+    extensions: &[String],
     fallback: Option<&RuntimeConfig>,
 ) -> serde_json::Value {
     let root_version = varlink_get_root_version(avocadoctl_socket).await;
@@ -43,6 +47,7 @@ pub async fn current_shadow(
     build_shadow(
         tunnels,
         keepalive_secs,
+        extensions,
         runtime.as_ref().or(fallback),
         root_version,
     )
@@ -61,15 +66,20 @@ mod tests {
         }
     }
 
+    fn keys() -> Vec<String> {
+        vec!["logging".into(), "observability".into()]
+    }
+
     #[test]
     fn a_shadow_has_every_field_it_is_given() {
-        let shadow = build_shadow(true, 30, Some(&runtime()), Some(3));
+        let shadow = build_shadow(true, 30, &keys(), Some(&runtime()), Some(3));
         assert_eq!(
             shadow,
             serde_json::json!({
                 "type": "shadow",
                 "tunnels": true,
                 "keepalive_secs": 30,
+                "extensions": ["logging", "observability"],
                 "target": TEST_TARGET,
                 "runtime_id": "rt-id",
                 "runtime_name": "dev",
@@ -81,13 +91,14 @@ mod tests {
 
     #[test]
     fn a_shadow_without_runtime_or_root_version_still_has_the_target() {
-        let shadow = build_shadow(false, 10, None, None);
+        let shadow = build_shadow(false, 10, &[], None, None);
         assert_eq!(
             shadow,
             serde_json::json!({
                 "type": "shadow",
                 "tunnels": false,
                 "keepalive_secs": 10,
+                "extensions": [],
                 "target": TEST_TARGET,
             })
         );
@@ -101,13 +112,14 @@ mod tests {
     /// The shadow after a runtime update and after a rat change.
     #[tokio::test]
     async fn without_avocadoctl_the_current_shadow_uses_the_fallback_runtime() {
-        let shadow = current_shadow(&no_avocadoctl(), true, 30, Some(&runtime())).await;
+        let shadow = current_shadow(&no_avocadoctl(), true, 30, &keys(), Some(&runtime())).await;
         assert_eq!(
             shadow,
             serde_json::json!({
                 "type": "shadow",
                 "tunnels": true,
                 "keepalive_secs": 30,
+                "extensions": ["logging", "observability"],
                 "target": TEST_TARGET,
                 "runtime_id": "rt-id",
                 "runtime_name": "dev",
@@ -118,13 +130,14 @@ mod tests {
 
     #[tokio::test]
     async fn without_avocadoctl_or_a_fallback_the_current_shadow_still_has_the_target() {
-        let shadow = current_shadow(&no_avocadoctl(), false, 30, None).await;
+        let shadow = current_shadow(&no_avocadoctl(), false, 30, &[], None).await;
         assert_eq!(
             shadow,
             serde_json::json!({
                 "type": "shadow",
                 "tunnels": false,
                 "keepalive_secs": 30,
+                "extensions": [],
                 "target": TEST_TARGET,
             })
         );
