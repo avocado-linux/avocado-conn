@@ -245,6 +245,10 @@ pub async fn connect_and_run(
     let mut pending: HashMap<String, TunnelPrep> = HashMap::new();
     // An extension data frame that waits for room in the data window.
     let mut data: Option<crate::extensions::Frame> = None;
+    // An extension or local handler event that waits for room in the data
+    // window. Events share the window with data, so conn's own messages
+    // wait behind at most one window of extension traffic.
+    let mut handler_event: Option<String> = None;
     let window = client.window();
     let mut ack_check = tokio::time::interval(ACK_CHECK);
 
@@ -325,11 +329,17 @@ pub async fn connect_and_run(
                     }
                 }
             }
-            Some(event) = handler_events.recv() => {
-                if let Err(e) = client
-                    .publish(&event_topic, QoS::AtLeastOnce, event)
-                    .await
-                {
+            Some(event) = handler_events.recv(), if handler_event.is_none() => {
+                handler_event = Some(event);
+            }
+            permit = window.clone().acquire_many_owned(
+                handler_event.as_ref().map_or(0, |e| crate::publish::event_cost(e.len()))
+            ), if handler_event.is_some() => {
+                let (Some(event), Ok(window)) = (handler_event.take(), permit) else {
+                    continue;
+                };
+                let held = crate::publish::Held::event(window);
+                if let Err(e) = client.publish_held(&event_topic, event, held).await {
                     error!("failed to publish local handler event: {e}");
                     el_task.abort();
                     bail!("handler event publish failed: {e}");
@@ -354,12 +364,12 @@ pub async fn connect_and_run(
             // `publish::ACK_DEADLINE`, and a link too slow to take a full
             // window in rumqttc's 5 s flush timeout (see
             // docs/extension-sockets.md).
-            Some(frame) = extensions.next_data(), if data.is_none() && outbox.is_empty() && handler_events.is_empty() => {
+            Some(frame) = extensions.next_data(), if data.is_none() && handler_event.is_none() && outbox.is_empty() && handler_events.is_empty() => {
                 data = Some(frame);
             }
             permit = window.clone().acquire_many_owned(
                 data.as_ref().map_or(0, |f| crate::publish::window_cost(f.payload.len()))
-            ), if data.is_some() && outbox.is_empty() && handler_events.is_empty() => {
+            ), if data.is_some() && handler_event.is_none() && outbox.is_empty() && handler_events.is_empty() => {
                 let (Some(frame), Ok(window)) = (data.take(), permit) else {
                     continue;
                 };
@@ -376,9 +386,9 @@ pub async fn connect_and_run(
                 if let Some(age) = client.oldest_unacked()
                     && age >= crate::publish::ACK_DEADLINE
                 {
-                    error!(?age, "no PUBACK for an extension data frame, ending the MQTT session");
+                    error!(?age, "no PUBACK for extension data or an event, ending the MQTT session");
                     el_task.abort();
-                    bail!("no PUBACK for an extension data frame in {age:?}");
+                    bail!("no PUBACK for extension data or an event in {age:?}");
                 }
             }
             _ = shutdown.changed() => {
@@ -1686,6 +1696,29 @@ mod tests {
         }
         assert!(worst < Duration::from_secs(4), "control waited {worst:?}");
         assert!(broker.seen.lock().unwrap().data > 0, "data flows");
+        session.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn large_control_events_do_not_hold_up_conns_own_messages() {
+        // The broker reads 128 KiB/s. The extension sends 200 KiB events as
+        // fast as conn reads them.
+        let broker = fake_broker(Some(128 << 10), true).await;
+        let (session, listener, dir) = device(broker.port, "bigctl");
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let ev = serde_json::json!({"type": "logging.x", "pad": "a".repeat(200 << 10)});
+            let ev = ev.to_string();
+            let mut frame = vec![1u8];
+            frame.extend_from_slice(&(ev.len() as u32).to_be_bytes());
+            frame.extend_from_slice(ev.as_bytes());
+            while s.write_all(&frame).await.is_ok() {}
+        });
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let rtt = round_trip(&broker, "c1").await;
+        assert!(rtt < Duration::from_secs(4), "control waited {rtt:?}");
+        assert!(!session.is_finished(), "session ended: {:?}", session.await);
         session.abort();
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -23,8 +23,11 @@ and the project uses [Semantic Versioning](https://semver.org/).
   at most 256 KiB. Data has its own budget (4 MiB for each extension, held
   until the broker's PUBACK) and a 288 KiB window of unacknowledged data,
   goes after conn's own messages, never makes conn wait, and is dropped
-  while an update is in progress (control frames continue). No config
-  needed. With no sockets, nothing changes. See `docs/extension-sockets.md`.
+  while the new OS is in its health trial or conn applies a runtime update
+  (control frames continue). Extension and `[local_handler]` events share
+  that window, so conn's own messages wait behind at most one window. A
+  data frame or event with no PUBACK in 120 s ends the MQTT session. No
+  config needed. With no sockets, nothing changes. See `docs/extension-sockets.md`.
 - conn accepts an extension socket only when the listening process runs as
   root (`SO_PEERCRED`). It publishes an extension's `command_*` replies only
   for commands that it sent to that extension, and answers

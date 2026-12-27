@@ -151,6 +151,13 @@ commands from before the restart.
 Control events use the same queue as `[local_handler]` events (64 events).
 When this queue is full, conn stops reading the socket.
 
+Control events also share the data window (see the next section) with
+data frames. Each event counts its payload plus 4 KiB until the broker
+sends the PUBACK for it. Thus a full window holds at most 72 events. conn's
+own messages (shadow, `update_result`, `tunnel_*` and the replies of conn)
+do not use the window. They wait behind at most one window of extension
+traffic. Events go before data frames.
+
 ### Data (kind 2)
 
 conn publishes the payload unchanged on `data/<id>/<key>` at QoS 1. conn
@@ -164,22 +171,23 @@ Data has its own queue, separate from the events of conn:
    the budget is full, conn stops reading the socket of that extension.
 2. conn publishes data only when its own outbox and the event queue are
    empty.
-3. The data window limits the data that the broker did not acknowledge, for
-   all extensions together: 288 KiB, with 32 KiB of it charged for each
-   frame. Thus it holds one frame of the largest size, or up to 9 small
-   frames. Control messages (shadow, `tunnel_ack`, command results) wait
-   behind at most this much data.
+3. The data window limits the data and the events that the broker did not
+   acknowledge, for all extensions together: 288 KiB, with 32 KiB of it
+   charged for each data frame. Thus it holds one frame of the largest
+   size, or up to 9 small frames. conn's own messages (shadow,
+   `tunnel_ack`, `update_result`) wait behind at most this much extension
+   traffic.
 4. conn never waits to publish data. If the MQTT request queue is full,
    conn drops the frame. The MQTT session continues. The extension sends
    the frame again when it gets no `data_ack`.
 5. The MQTT client gives each packet 5 s to go into the socket. Thus a link
    must take one full data window (288 KiB) in 5 s, about 60 KiB/s
    (480 kbit/s). On a slower link, keep the frames smaller.
-6. If the broker sends no PUBACK for a data frame in 120 s, conn writes an
-   error to the log and ends the MQTT session, then connects again. The
-   MQTT client cannot use the packet id of that frame again in the same
-   session, so without this the frame would stop all extension data, and
-   later conn's own messages.
+6. If the broker sends no PUBACK for a data frame or an extension event in
+   120 s, conn writes an error to the log and ends the MQTT session, then
+   connects again. The MQTT client cannot use the packet id of that
+   message again in the same session, so without this the message would
+   stop all extension traffic, and later conn's own messages.
 
 ## Updates
 

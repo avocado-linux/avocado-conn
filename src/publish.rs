@@ -7,7 +7,8 @@
 //! request order, and `Acks` (in the eventloop task) takes one tag for each
 //! `Outgoing::Publish`. A data frame's tag holds its permits until the
 //! PUBACK for its packet id. When the session ends, the permits are released.
-//! A frame with no PUBACK after `ACK_DEADLINE` ends the session.
+//! Extension and local handler events hold window permits the same way. A
+//! frame or event with no PUBACK after `ACK_DEADLINE` ends the session.
 
 use rumqttc::{AsyncClient, ClientError, Event, Outgoing, Packet, QoS};
 use std::collections::{HashMap, VecDeque};
@@ -18,15 +19,19 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 /// Window cost of a data frame in addition to its payload. It limits the
 /// count of small frames in the window.
 const DATA_SLOT: usize = 32 << 10;
-/// Unacknowledged extension data in the MQTT session, in bytes plus
-/// `DATA_SLOT` for each frame: one frame of the largest size, or up to 9
-/// small frames. This bounds the data that control packets can wait behind
-/// in rumqttc and on the link, and the data that can still go out after an
-/// update starts.
+/// Window cost of an extension or local handler event in addition to its
+/// payload. A full window then holds at most 72 events, fewer than the 100
+/// publishes that rumqttc keeps in flight.
+const EVENT_SLOT: usize = 4 << 10;
+/// Unacknowledged extension data and events in the MQTT session, in bytes
+/// plus a slot cost for each publish: one frame of the largest size, or up
+/// to 9 small data frames. This bounds the extension traffic that conn's own
+/// messages can wait behind in rumqttc and on the link, and the data that
+/// can still go out after an update starts.
 pub const DATA_WINDOW: usize = crate::extensions::MAX_FRAME + DATA_SLOT;
 
-/// A data frame with no PUBACK after this ends the MQTT session. rumqttc
-/// keeps its packet id taken, so the frame would hold the window, and later
+/// A data frame or event with no PUBACK after this ends the MQTT session.
+/// rumqttc keeps its packet id taken, so it would hold the window, and later
 /// the request queue, until the session ends.
 pub const ACK_DEADLINE: Duration = if cfg!(test) {
     Duration::from_secs(5)
@@ -39,26 +44,39 @@ pub fn window_cost(len: usize) -> u32 {
     (len + DATA_SLOT).min(DATA_WINDOW) as u32
 }
 
-/// The permits of one data frame, held until its PUBACK.
+/// Window cost of an event with `len` payload bytes.
+pub fn event_cost(len: usize) -> u32 {
+    (len + EVENT_SLOT).min(DATA_WINDOW) as u32
+}
+
+/// The permits of one data frame or event, held until its PUBACK. An event
+/// has no extension budget.
 pub struct Held {
-    _budget: OwnedSemaphorePermit,
+    _budget: Option<OwnedSemaphorePermit>,
     _window: OwnedSemaphorePermit,
 }
 
 impl Held {
     pub fn new(budget: OwnedSemaphorePermit, window: OwnedSemaphorePermit) -> Self {
         Self {
-            _budget: budget,
+            _budget: Some(budget),
+            _window: window,
+        }
+    }
+
+    pub fn event(window: OwnedSemaphorePermit) -> Self {
+        Self {
+            _budget: None,
             _window: window,
         }
     }
 }
 
 /// One tag for each publish request, in request order. `Some` for a data
-/// frame.
+/// frame or an event that holds window permits.
 type Tags = Arc<Mutex<VecDeque<Option<Held>>>>;
-/// Data frames sent and not acknowledged, by packet id, with the time they
-/// went out.
+/// Data frames and events sent and not acknowledged, by packet id, with the
+/// time they went out.
 type Unacked = Arc<Mutex<HashMap<u16, (Instant, Held)>>>;
 
 pub struct Publisher {
@@ -102,6 +120,24 @@ impl Publisher {
         result
     }
 
+    /// Publish at QoS 1 and keep `held` until the PUBACK.
+    pub async fn publish_held(
+        &self,
+        topic: &str,
+        payload: String,
+        held: Held,
+    ) -> Result<(), ClientError> {
+        self.tags.lock().unwrap().push_back(Some(held));
+        let result = self
+            .client
+            .publish(topic, QoS::AtLeastOnce, false, payload)
+            .await;
+        if result.is_err() {
+            self.tags.lock().unwrap().pop_back();
+        }
+        result
+    }
+
     /// Queue a data frame at QoS 1 without waiting. False when rumqttc's
     /// request queue is full: the frame is dropped and its permits released.
     pub fn try_publish_data(&self, topic: &str, payload: Vec<u8>, held: Held) -> bool {
@@ -131,8 +167,8 @@ impl Publisher {
         self.window.clone()
     }
 
-    /// How long the oldest unacknowledged data frame has waited for its
-    /// PUBACK. `None` when every data frame is acknowledged.
+    /// How long the oldest unacknowledged data frame or event has waited for
+    /// its PUBACK. `None` when all are acknowledged.
     pub fn oldest_unacked(&self) -> Option<Duration> {
         let unacked = self.unacked.lock().unwrap();
         unacked.values().map(|(at, _)| at.elapsed()).max()
@@ -274,5 +310,9 @@ mod tests {
         );
         assert!(2 * window_cost(1) as usize <= DATA_WINDOW);
         assert!(window_cost(crate::extensions::MAX_FRAME) + window_cost(0) > DATA_WINDOW as u32);
+        // Events: the largest fits the window, and a full window of small
+        // ones stays under rumqttc's 100 publishes in flight.
+        assert!(event_cost(crate::extensions::MAX_FRAME) as usize <= DATA_WINDOW);
+        assert!(DATA_WINDOW / event_cost(0) as usize <= 72);
     }
 }
