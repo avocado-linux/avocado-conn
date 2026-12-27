@@ -183,11 +183,15 @@ extensions. conn continues to read the extension sockets, so control frames (for
 `command_result` and `<key>.state`) continue to flow. An update is in
 progress in these cases:
 
-1. conn applies a runtime update (`AddFromUrl` to avocadoctl).
-2. The avocadoctl OS update marker `/var/lib/avocado/pending-update.json`
-   exists. avocadoctl writes it when it applies an OS update and removes it
-   when the new OS commits or rolls back. Thus it covers the reboot and the
-   health trial.
+1. conn applies a runtime update (`AddFromUrl` to avocadoctl). This
+   includes the OS write when the runtime needs a new OS.
+2. The new OS is in its health trial: the avocadoctl OS update marker
+   `/var/lib/avocado/pending-update.json` has `"phase":"trial"`.
+
+conn does not hold data for the other phases of the marker. avocadoctl
+keeps the marker in `writing` after a failed artifact write, and in
+`activated` until the reboot, which an operator can defer. A marker that
+conn cannot parse does not hold data.
 
 conn also drops data frames that were in its queue when the update started.
 The data in the data window (at most 288 KiB) was already given to the MQTT

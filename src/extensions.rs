@@ -36,12 +36,11 @@ use tracing::{debug, info, warn};
 
 /// Directory that extensions put their sockets in.
 pub const DIR: &str = "/run/avocado/extension-sockets";
-/// avocadoctl's OS update marker. It exists from the OS update apply until
-/// the new OS commits or rolls back, so it covers both "pending reboot" and
-/// "in trial". avocadoctl keeps it at `$AVOCADO_BASE_DIR/pending-update.json`
-/// with the base `/var/lib/avocado`. This file check is for v1: when PR #35
-/// (update outcomes and trial state from avocadoctl) merges, use its trial
-/// state instead.
+/// avocadoctl's OS update marker, at `$AVOCADO_BASE_DIR/pending-update.json`
+/// with the base `/var/lib/avocado`. Its `phase` is `writing`, `activated`,
+/// `trial` or `rejected`. Only `trial` holds data (see `os_in_trial`). This
+/// file check is for v1: when PR #35 (update outcomes and trial state from
+/// avocadoctl) merges, use its trial state instead.
 pub const UPDATE_MARKER: &str = "/var/lib/avocado/pending-update.json";
 /// How often the directory is scanned for added and removed sockets.
 const SCAN: Duration = Duration::from_secs(5);
@@ -424,10 +423,20 @@ fn reply_allowed(routes: &Routes, extension: &str, event: &str) -> bool {
     open
 }
 
-/// True while an OS update is pending or in trial, or conn is applying a
-/// runtime update.
+/// True while conn is applying a runtime update (this includes the OS write
+/// of an update that conn starts), or the new OS is in its health trial.
 fn update_in_progress(marker: &Path) -> bool {
-    crate::mqtt::update_running() || marker.exists()
+    crate::mqtt::update_running() || os_in_trial(marker)
+}
+
+/// True when avocadoctl's update marker is in phase `trial`. The marker
+/// alone is not enough: it stays in `writing` after a failed artifact write,
+/// and in `activated` until the reboot, which an operator can defer. A marker
+/// that does not parse is no hold.
+fn os_in_trial(marker: &Path) -> bool {
+    std::fs::read(marker).is_ok_and(|text| {
+        serde_json::from_slice::<serde_json::Value>(&text).is_ok_and(|v| v["phase"] == "trial")
+    })
 }
 
 /// Count and log one data frame dropped for an update in progress.
@@ -801,6 +810,9 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
+    /// An avocadoctl update marker for a new OS in its health trial.
+    pub(crate) const TRIAL: &str = r#"{"format_version":2,"phase":"trial"}"#;
+
     #[test]
     fn extension_keys_follow_the_pattern() {
         for ok in ["observability", "logging", "a", "a1_b-c", &"a".repeat(32)] {
@@ -902,6 +914,29 @@ mod tests {
             serde_json::from_str::<Value>(&ev).unwrap()["type"],
             "command_ack"
         );
+    }
+
+    #[test]
+    fn only_an_os_update_marker_in_trial_holds_data() {
+        let dir = std::env::temp_dir().join(format!("extensions-marker-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("pending-update.json");
+        assert!(!update_in_progress(&marker), "no marker");
+        // avocadoctl leaves `writing` after a failed artifact write, and
+        // `activated` until the reboot, which an operator can defer.
+        for (text, hold) in [
+            (r#"{"format_version":2,"phase":"trial"}"#, true),
+            (r#"{"format_version":2,"phase":"writing"}"#, false),
+            (r#"{"format_version":2,"phase":"activated"}"#, false),
+            (r#"{"format_version":2,"phase":"rejected"}"#, false),
+            (r#"{"os_build_id":"x"}"#, false),
+            ("{}", false),
+            ("not json", false),
+        ] {
+            std::fs::write(&marker, text).unwrap();
+            assert_eq!(update_in_progress(&marker), hold, "{text}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -1086,7 +1121,7 @@ mod tests {
     #[tokio::test]
     async fn data_is_dropped_and_control_flows_while_an_update_is_in_progress() {
         let mut f = fake("hold");
-        std::fs::write(&f.marker, "{}").unwrap();
+        std::fs::write(&f.marker, TRIAL).unwrap();
         let listener = tokio::net::UnixListener::bind(f.dir.join("logging.sock")).unwrap();
         let (mut s, _) = listener.accept().await.unwrap();
         recv(&mut s).await;
@@ -1123,7 +1158,7 @@ mod tests {
         send(&mut s, 2, b"two").await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(f.extensions.dropped_for_update(), 0);
-        std::fs::write(&f.marker, "{}").unwrap();
+        std::fs::write(&f.marker, TRIAL).unwrap();
         let next = tokio::time::timeout(Duration::from_millis(100), f.extensions.next_data()).await;
         assert!(next.is_err(), "no queued data once the update started");
         assert_eq!(f.extensions.dropped_for_update(), 2);
@@ -1228,7 +1263,7 @@ mod tests {
         });
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(f.events.try_recv().is_err());
-        std::fs::write(&f.marker, "{}").unwrap();
+        std::fs::write(&f.marker, TRIAL).unwrap();
         let ev = tokio::time::timeout(Duration::from_secs(5), f.events.recv())
             .await
             .expect("control frame read during the update");
