@@ -242,20 +242,12 @@ pub async fn connect_and_run(
                             .publish(&presence_topic, QoS::AtMostOnce, false, [0x01u8])
                             .await?;
                         // Send device shadow: capabilities + config + runtime + tuf reported on every connect.
-                        let mut shadow = serde_json::json!({
-                            "type": "shadow",
-                            "tunnels": rat_available.load(Ordering::Relaxed),
-                            "keepalive_secs": keepalive_secs,
-                        });
-                        if let Some(rt) = &runtime {
-                            shadow["runtime_id"] = serde_json::json!(rt.id);
-                            shadow["runtime_name"] = serde_json::json!(rt.name);
-                            shadow["runtime_version"] = serde_json::json!(rt.version);
-                        }
-                        if let Some(v) = root_version {
-                            shadow["root_version"] = serde_json::json!(v);
-                        }
-                        crate::os_release::add_target(&mut shadow, crate::os_release::target());
+                        let shadow = crate::shadow::build_shadow(
+                            rat_available.load(Ordering::Relaxed),
+                            keepalive_secs,
+                            runtime.as_ref(),
+                            root_version,
+                        );
                         client
                             .publish(&event_topic, QoS::AtLeastOnce, false, shadow.to_string())
                             .await?;
@@ -510,28 +502,14 @@ async fn handle_server_message(
                         Ok(()) => {
                             info!("runtime update applied successfully");
                             // Re-read root version and active runtime after update, send updated shadow
-                            let new_rv = varlink_get_root_version(&socket).await;
-                            let new_rt = varlink_get_active_runtime(&socket).await;
-                            let mut shadow = serde_json::json!({
-                                "type": "shadow",
-                                "tunnels": rat.load(Ordering::Relaxed),
-                                "keepalive_secs": keepalive,
-                            });
-                            crate::os_release::add_target(&mut shadow, crate::os_release::target());
-                            if let Some(v) = new_rv {
-                                info!(root_version = v, "re-read root version after update");
-                                shadow["root_version"] = serde_json::json!(v);
-                            }
-                            if let Some(ref rt) = new_rt {
-                                info!(runtime_name = ?rt.name, runtime_version = ?rt.version, "re-read active runtime after update");
-                                shadow["runtime_id"] = serde_json::json!(rt.id);
-                                shadow["runtime_name"] = serde_json::json!(rt.name);
-                                shadow["runtime_version"] = serde_json::json!(rt.version);
-                            } else if let Some(rt) = &runtime_clone {
-                                shadow["runtime_id"] = serde_json::json!(rt.id);
-                                shadow["runtime_name"] = serde_json::json!(rt.name);
-                                shadow["runtime_version"] = serde_json::json!(rt.version);
-                            }
+                            let shadow = crate::shadow::current_shadow(
+                                &socket,
+                                rat.load(Ordering::Relaxed),
+                                keepalive,
+                                runtime_clone.as_ref(),
+                            )
+                            .await;
+                            info!(%shadow, "re-read root version and active runtime after update");
                             let _ = tx.send(shadow.to_string());
                             serde_json::json!({"type": "update_result", "success": true})
                         }

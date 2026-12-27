@@ -3,7 +3,6 @@
 //! conn, so it is read once.
 
 use std::path::Path;
-use std::sync::OnceLock;
 
 /// The OS file. `/etc/os-release` is a symlink to it, but a merged
 /// configuration extension can replace `/etc/os-release` with its own file.
@@ -11,14 +10,24 @@ use std::sync::OnceLock;
 /// so only this file is read.
 const PATH: &str = "/usr/lib/os-release";
 
-static TARGET: OnceLock<Option<String>> = OnceLock::new();
-
 /// The Avocado target of this device, or `None` on images without
 /// `AVOCADO_TARGET` (older images).
+#[cfg(not(test))]
 pub fn target() -> Option<&'static str> {
+    static TARGET: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     TARGET
         .get_or_init(|| read_target(Path::new(PATH)))
         .as_deref()
+}
+
+/// The target that [`target()`] gives in tests, so that tests can check
+/// that each shadow has it.
+#[cfg(test)]
+pub const TEST_TARGET: &str = "test-target";
+
+#[cfg(test)]
+pub fn target() -> Option<&'static str> {
+    Some(TEST_TARGET)
 }
 
 /// `AVOCADO_TARGET` from the os-release file at `path`, or `None` when the
@@ -57,8 +66,8 @@ fn value(text: &str, key: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-/// Add `"target"` to a shadow when there is a target. Callers pass
-/// [`target()`].
+/// Add `"target"` to a shadow when there is a target.
+/// `crate::shadow::build_shadow` calls it with [`target()`].
 pub fn add_target(shadow: &mut serde_json::Value, target: Option<&str>) {
     if let Some(t) = target {
         shadow["target"] = serde_json::json!(t);

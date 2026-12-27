@@ -10,6 +10,7 @@ mod device_id;
 mod local_handler;
 mod mqtt;
 mod os_release;
+mod shadow;
 
 use config::AgentConfig;
 
