@@ -1455,6 +1455,8 @@ mod tests {
     struct Seen {
         /// Data publishes the broker read.
         data: usize,
+        /// The topic of each data publish.
+        data_topics: Vec<String>,
         /// Event payloads, with the time the broker read them.
         events: Vec<(std::time::Instant, String)>,
     }
@@ -1463,6 +1465,18 @@ mod tests {
         port: u16,
         seen: Arc<Mutex<Seen>>,
         to_device: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        /// Packet ids of data publishes not acknowledged yet, while data
+        /// acks are off (`None` once they are on).
+        held_acks: Arc<Mutex<Option<Vec<[u8; 2]>>>>,
+    }
+
+    impl Broker {
+        /// Acknowledge the data publishes held so far, and all later ones.
+        fn release_data_acks(&self) {
+            for [hi, lo] in self.held_acks.lock().unwrap().take().unwrap_or_default() {
+                let _ = self.to_device.send(vec![0x40, 2, hi, lo]);
+            }
+        }
     }
 
     fn remaining_length(mut n: usize, out: &mut Vec<u8>) {
@@ -1516,6 +1530,8 @@ mod tests {
         let (to_device, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let tx = to_device.clone();
         let seen2 = seen.clone();
+        let held_acks = Arc::new(Mutex::new((!ack_data).then(Vec::new)));
+        let held2 = held_acks.clone();
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let (mut rd, mut wr) = stream.into_split();
@@ -1556,15 +1572,18 @@ mod tests {
                                 let mut seen = seen2.lock().unwrap();
                                 if data {
                                     seen.data += 1;
+                                    seen.data_topics.push(topic.to_string());
                                 } else if topic.starts_with("event/") {
                                     let text = String::from_utf8_lossy(&body[at..]).into_owned();
                                     seen.events.push((std::time::Instant::now(), text));
                                 }
                             }
-                            if let Some([hi, lo]) = pkid
-                                && (ack_data || !data)
-                            {
-                                let _ = tx.send(vec![0x40, 2, hi, lo]);
+                            if let Some([hi, lo]) = pkid {
+                                let mut held = held2.lock().unwrap();
+                                match held.as_mut() {
+                                    Some(held) if data => held.push([hi, lo]),
+                                    _ => drop(tx.send(vec![0x40, 2, hi, lo])),
+                                }
                             }
                         }
                         _ => {}
@@ -1577,12 +1596,14 @@ mod tests {
             port,
             seen,
             to_device,
+            held_acks,
         }
     }
 
     /// Run `connect_and_run` against the broker, with one extension
-    /// (`logging`) in a test socket directory. Returns the session task and
-    /// the extension's listener.
+    /// (`logging`) in a test socket directory. It connects once conn found
+    /// the socket. Returns the session task, the extension's listener and
+    /// the directory (with the update marker at `pending-update.json`).
     fn device(
         port: u16,
         tag: &str,
@@ -1601,6 +1622,13 @@ mod tests {
                 tokio::sync::mpsc::channel(crate::local_handler::EVENTS);
             let mut extensions =
                 crate::extensions::Extensions::start_for_test(ext_dir, "dev-1", events_tx);
+            let mut keys = extensions.keys();
+            while keys.borrow_and_update().is_empty() {
+                tokio::time::timeout(Duration::from_secs(5), keys.changed())
+                    .await
+                    .expect("socket found")
+                    .unwrap();
+            }
             let (outbox_tx, mut outbox_rx) = tokio::sync::mpsc::unbounded_channel();
             let (_shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
             let cfg = MqttConfig {
@@ -1678,6 +1706,97 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("no answer for {id}");
+    }
+
+    /// Read one control frame from conn on an extension socket.
+    async fn control(s: &mut UnixStream) -> serde_json::Value {
+        use tokio::io::AsyncReadExt;
+        let mut head = [0u8; 5];
+        s.read_exact(&mut head).await.unwrap();
+        assert_eq!(head[0], 1);
+        let mut buf = vec![0u8; u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize];
+        s.read_exact(&mut buf).await.unwrap();
+        serde_json::from_slice(&buf).unwrap()
+    }
+
+    /// Wait up to 5 s for `check` on what the broker saw.
+    async fn wait_for(broker: &Broker, what: &str, check: impl Fn(&Seen) -> bool) {
+        for _ in 0..500 {
+            if check(&broker.seen.lock().unwrap()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("broker did not see {what}");
+    }
+
+    #[tokio::test]
+    async fn extension_state_shadow_and_data_reach_the_broker() {
+        let broker = fake_broker(None, true).await;
+        let (session, listener, dir) = device(broker.port, "wire");
+        let (mut s, _) = listener.accept().await.unwrap();
+        // The extension learns that MQTT is up.
+        let connected = tokio::time::timeout(Duration::from_secs(5), async {
+            while control(&mut s).await["connected"] != true {}
+        })
+        .await;
+        assert!(connected.is_ok(), "no conn_state with connected true");
+        // The connect shadow lists the extension.
+        wait_for(&broker, "a shadow with extensions", |seen| {
+            seen.events.iter().any(|(_, text)| {
+                let v: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+                v["type"] == "shadow" && v["extensions"] == serde_json::json!(["logging"])
+            })
+        })
+        .await;
+        // More than one window of full-size frames gets through, all on the
+        // extension's topic.
+        let len = crate::extensions::MAX_FRAME;
+        let mut frame = vec![2u8];
+        frame.extend_from_slice(&(len as u32).to_be_bytes());
+        frame.resize(5 + len, 0xab);
+        for _ in 0..3 {
+            s.write_all(&frame).await.unwrap();
+        }
+        wait_for(&broker, "3 data frames", |seen| seen.data == 3).await;
+        assert_eq!(
+            broker.seen.lock().unwrap().data_topics,
+            ["data/dev-1/logging"; 3]
+        );
+        assert!(!session.is_finished(), "session ended: {:?}", session.await);
+        session.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_frame_waiting_for_the_window_is_dropped_when_an_update_starts() {
+        let broker = fake_broker(None, false).await;
+        let (session, listener, dir) = device(broker.port, "waitupd");
+        let (mut s, _) = listener.accept().await.unwrap();
+        // A full-size frame fills the window. The next one waits for it.
+        let len = crate::extensions::MAX_FRAME;
+        let mut frame = vec![2u8];
+        frame.extend_from_slice(&(len as u32).to_be_bytes());
+        frame.resize(5 + len, 0xab);
+        s.write_all(&frame).await.unwrap();
+        wait_for(&broker, "the first frame", |seen| seen.data == 1).await;
+        s.write_all(&[2, 0, 0, 0, 1, b'x']).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        std::fs::write(
+            dir.join("pending-update.json"),
+            crate::extensions::tests::TRIAL,
+        )
+        .unwrap();
+        broker.release_data_acks();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            broker.seen.lock().unwrap().data,
+            1,
+            "no data during the update"
+        );
+        assert!(!session.is_finished(), "session ended: {:?}", session.await);
+        session.abort();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

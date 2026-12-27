@@ -303,6 +303,28 @@ mod tests {
     }
 
     #[test]
+    fn a_data_frame_that_rumqttc_cannot_queue_leaves_no_tag() {
+        let options = rumqttc::MqttOptions::new("t", "127.0.0.1", 1883);
+        // A request queue of one, and no eventloop polls it.
+        let (client, _eventloop) = AsyncClient::new(options, 1);
+        let (publisher, _acks) = Publisher::new(client);
+        let budget = Arc::new(Semaphore::new(2));
+        let held = |p: &Publisher| {
+            Held::new(
+                budget.clone().try_acquire_owned().unwrap(),
+                p.window().try_acquire_owned().unwrap(),
+            )
+        };
+        assert!(publisher.try_publish_data("data/d/k", vec![1], held(&publisher)));
+        assert!(!publisher.try_publish_data("data/d/k", vec![2], held(&publisher)));
+        // Only the queued frame has a tag, and the dropped frame's permits
+        // are back.
+        assert_eq!(publisher.tags.lock().unwrap().len(), 1);
+        assert_eq!(budget.available_permits(), 1);
+        assert_eq!(publisher.window().available_permits(), DATA_WINDOW - 1);
+    }
+
+    #[test]
     fn the_window_takes_one_largest_frame() {
         assert_eq!(
             window_cost(crate::extensions::MAX_FRAME) as usize,

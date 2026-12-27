@@ -155,7 +155,8 @@ mod tests {
                 continue;
             }
             let text = std::fs::read_to_string(&path).unwrap();
-            let code = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+            // The test module is at the end of each file.
+            let code = text.split("mod tests {").next().unwrap();
             let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
             assert!(
                 !code.contains(r#""type":"shadow""#),

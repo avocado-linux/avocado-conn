@@ -26,6 +26,65 @@ async fn probe_rat(socket_path: &str) -> bool {
     tokio::net::UnixStream::connect(socket_path).await.is_ok()
 }
 
+/// Publish an updated shadow on `tx` when rat's availability or the set of
+/// extension sockets changes.
+#[allow(clippy::too_many_arguments)]
+async fn watch_shadow(
+    rat: Arc<AtomicBool>,
+    socket_path: String,
+    tx: tokio::sync::mpsc::UnboundedSender<String>,
+    keepalive: u64,
+    avocadoctl: String,
+    rt_cfg: Option<RuntimeConfig>,
+    mut fast_left: u32,
+    mut keys: tokio::sync::watch::Receiver<Vec<String>>,
+) {
+    let probe = tokio::time::sleep(next_rat_probe_delay(&mut fast_left));
+    tokio::pin!(probe);
+    let mut keys_open = true;
+    loop {
+        tokio::select! {
+            _ = &mut probe => {
+                probe
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + next_rat_probe_delay(&mut fast_left));
+                let now_available = probe_rat(&socket_path).await;
+                if now_available {
+                    fast_left = 0;
+                }
+                let was_available = rat.load(Ordering::Relaxed);
+                if now_available == was_available {
+                    continue;
+                }
+                info!(
+                    was = was_available,
+                    now = now_available,
+                    "rat availability changed"
+                );
+                rat.store(now_available, Ordering::Relaxed);
+            }
+            changed = keys.changed(), if keys_open => {
+                if changed.is_err() {
+                    keys_open = false;
+                    continue;
+                }
+                info!(extensions = ?*keys.borrow_and_update(), "extension sockets changed");
+            }
+        }
+        // Publish updated shadow so the server knows immediately.
+        let extension_keys = keys.borrow().clone();
+        let shadow = crate::shadow::current_shadow(
+            &avocadoctl,
+            rat.load(Ordering::Relaxed),
+            keepalive,
+            &extension_keys,
+            rt_cfg.as_ref(),
+        )
+        .await;
+        let _ = tx.send(shadow.to_string());
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     mqtt_cfg: MqttConfig,
@@ -100,61 +159,18 @@ pub async fn run(
     // activation conn can start before rat binds its socket. A change in the
     // set of extension sockets also publishes an updated shadow.
     {
-        let rat = rat_available.clone();
-        let socket_path = rat_socket_path.clone();
-        let tx = outbox_tx.clone();
-        let keepalive = intervals.keepalive_secs;
-        let avocadoctl = avocadoctl_socket.clone();
-        let rt_cfg = runtime.clone();
-        let mut fast_left = if initial { 0 } else { FAST_RAT_PROBES };
         let mut keys = extensions.keys();
         keys.borrow_and_update();
-        tokio::spawn(async move {
-            let probe = tokio::time::sleep(next_rat_probe_delay(&mut fast_left));
-            tokio::pin!(probe);
-            let mut keys_open = true;
-            loop {
-                tokio::select! {
-                    _ = &mut probe => {
-                        probe
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + next_rat_probe_delay(&mut fast_left));
-                        let now_available = probe_rat(&socket_path).await;
-                        if now_available {
-                            fast_left = 0;
-                        }
-                        let was_available = rat.load(Ordering::Relaxed);
-                        if now_available == was_available {
-                            continue;
-                        }
-                        info!(
-                            was = was_available,
-                            now = now_available,
-                            "rat availability changed"
-                        );
-                        rat.store(now_available, Ordering::Relaxed);
-                    }
-                    changed = keys.changed(), if keys_open => {
-                        if changed.is_err() {
-                            keys_open = false;
-                            continue;
-                        }
-                        info!(extensions = ?*keys.borrow_and_update(), "extension sockets changed");
-                    }
-                }
-                // Publish updated shadow so the server knows immediately.
-                let extension_keys = keys.borrow().clone();
-                let shadow = crate::shadow::current_shadow(
-                    &avocadoctl,
-                    rat.load(Ordering::Relaxed),
-                    keepalive,
-                    &extension_keys,
-                    rt_cfg.as_ref(),
-                )
-                .await;
-                let _ = tx.send(shadow.to_string());
-            }
-        });
+        tokio::spawn(watch_shadow(
+            rat_available.clone(),
+            rat_socket_path.clone(),
+            outbox_tx.clone(),
+            intervals.keepalive_secs,
+            avocadoctl_socket.clone(),
+            runtime.clone(),
+            if initial { 0 } else { FAST_RAT_PROBES },
+            keys,
+        ));
     }
 
     // MQTT connect loop with auto-reconnect.
@@ -245,6 +261,36 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_change_in_the_extension_sockets_publishes_a_shadow() {
+        let (keys_tx, keys) = tokio::sync::watch::channel(Vec::new());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(watch_shadow(
+            Arc::new(AtomicBool::new(false)),
+            "/nonexistent/rat.sock".into(),
+            tx,
+            30,
+            "/nonexistent/avocadoctl.sock".into(),
+            None,
+            0,
+            keys,
+        ));
+        keys_tx
+            .send(vec!["logging".into(), "observability".into()])
+            .unwrap();
+        let shadow = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("a shadow")
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&shadow).unwrap();
+        assert_eq!(v["type"], "shadow");
+        assert_eq!(
+            v["extensions"],
+            serde_json::json!(["logging", "observability"])
+        );
+        task.abort();
+    }
 
     #[test]
     fn a_missed_startup_probe_retries_fast_then_settles() {
