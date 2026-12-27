@@ -41,7 +41,11 @@ socket of another extension. Thus conn checks the peer credentials
 (`SO_PEERCRED`) after it connects. conn accepts the socket only when the
 listening process runs as root (or as the same user as conn, for tests).
 For any other user, conn closes the connection, writes a warning to the
-log, and tries again with the backoff.
+log, and tries again with the backoff. Until a later attempt succeeds,
+conn holds no messages for that extension and answers each command at
+once with `extension_unavailable`. The same applies when conn gets
+"permission denied" on connect. The key stays in the shadow while the
+socket file is in the directory.
 
 ## Extensions in the device shadow
 
@@ -119,6 +123,7 @@ that it drops before the extension answers it:
 2. conn drops the oldest held command.
 3. The socket file is removed. This includes the commands that conn holds
    or queues, and the commands that the extension got but did not answer.
+4. conn may not connect to the socket (see "Socket location").
 
 ## Messages from the extension to conn
 

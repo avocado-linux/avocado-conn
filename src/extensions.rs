@@ -732,6 +732,9 @@ async fn connect(socket: &Path) -> std::io::Result<UnixStream> {
 /// Keep a connection to one extension's socket. Like `local_handler::run`:
 /// reconnects with backoff, holds messages (bounded by `HOLD`) while the
 /// extension is unreachable, and sends `conn_state` on connect and each change.
+/// While conn may not connect to the socket (permission denied, or a peer
+/// that `peer_allowed` refuses), it holds nothing: each command gets
+/// `extension_unavailable` at once.
 async fn run(
     extension: String,
     socket: PathBuf,
@@ -742,6 +745,7 @@ async fn run(
     let mut backoff = Duration::from_secs(1);
     let mut held: VecDeque<String> = Default::default();
     loop {
+        let mut refused = false;
         match connect(&socket).await {
             Ok(stream) => {
                 info!(extension, held = held.len(), "extension connected");
@@ -786,6 +790,13 @@ async fn run(
                 drop(reader);
                 warn!(extension, "extension disconnected");
             }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                warn!(extension, "extension socket refused: {e}");
+                refused = true;
+                for m in held.drain(..) {
+                    drop_held(&ctx, &extension, &m);
+                }
+            }
             Err(e) => warn!(extension, "extension unreachable: {e}"),
         }
         let wait = tokio::time::sleep(backoff);
@@ -794,6 +805,7 @@ async fn run(
             tokio::select! {
                 _ = &mut wait => break,
                 msg = inbound.recv() => match msg {
+                    Some(m) if refused => drop_held(&ctx, &extension, &m),
                     Some(m) => {
                         if held.len() == HOLD
                             && let Some(old) = held.pop_front()
@@ -1354,6 +1366,29 @@ pub(crate) mod tests {
             let id = result_for(&next_event(&mut f.events).await).expect("a result");
             ids.insert(id.as_str().unwrap().to_string());
         }
+    }
+
+    #[tokio::test]
+    async fn a_command_for_a_refused_socket_gets_extension_unavailable_at_once() {
+        use std::os::unix::fs::PermissionsExt;
+        if UnixStream::pair().unwrap().0.peer_cred().unwrap().uid() == 0 {
+            return; // root connects to any socket.
+        }
+        let mut f = fake("refused");
+        let path = f.dir.join("logging.sock");
+        let _listener = tokio::net::UnixListener::bind(&path).unwrap();
+        // conn cannot connect, as for a socket owned by another user.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            f.extensions
+                .route(&json!({"type":"command","id":"r1","command":"logging.boots"}))
+        );
+        let ev = tokio::time::timeout(Duration::from_millis(500), f.events.recv())
+            .await
+            .expect("a result before the next connect attempt")
+            .unwrap();
+        assert_eq!(result_for(&ev), Some(json!("r1")));
     }
 
     #[tokio::test]
