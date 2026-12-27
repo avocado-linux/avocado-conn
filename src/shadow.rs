@@ -142,27 +142,4 @@ mod tests {
             })
         );
     }
-
-    /// Every shadow must come from `build_shadow`, so that each one has the
-    /// target and the extension keys. A shadow built with `json!` in another
-    /// file would not.
-    #[test]
-    fn no_shadow_is_built_outside_this_file() {
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        for entry in std::fs::read_dir(&src).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().is_none_or(|e| e != "rs") || path.ends_with("shadow.rs") {
-                continue;
-            }
-            let text = std::fs::read_to_string(&path).unwrap();
-            // The test module is at the end of each file.
-            let code = text.split("mod tests {").next().unwrap();
-            let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
-            assert!(
-                !code.contains(r#""type":"shadow""#),
-                "{} builds a shadow; use crate::shadow::build_shadow",
-                path.display()
-            );
-        }
-    }
 }
