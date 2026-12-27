@@ -20,8 +20,12 @@ and the project uses [Semantic Versioning](https://semver.org/).
   sends `<key>.` commands, matching `data_ack` messages and `conn_state` to the
   extension, publishes the extension's control events on `event/<id>`, and
   publishes its data frames unchanged on `data/<id>/<key>`. Data frames are
-  at most 256 KiB. Data has its own budget (4 MiB for each extension, held
-  until the broker's PUBACK) and a 288 KiB window of unacknowledged data,
+  at most 64 KiB, the limit of ext-sdk 0.1.17, so a frame reaches the
+  broker inside the 5 s MQTT timeout on slow cellular links. A command
+  larger than 64 KiB is not sent to the extension and gets
+  `command_too_large`. Data has its own budget (256 KiB for each extension,
+  held until the broker's PUBACK) and a 72 KiB window of unacknowledged data
+  (one frame of the largest size),
   goes after conn's own messages, never makes conn wait, and is dropped
   while the new OS is in its health trial or conn applies a runtime update
   (control frames continue). Extension and `[local_handler]` events share

@@ -77,10 +77,17 @@ u8 kind | u32 BE len | payload
 | 1 | `1` | Control: one JSON object | Both |
 | 2 | `2` | Data: an opaque frame | Extension to conn |
 
-The largest payload is 256 KiB (262144 bytes), the same limit as the
-extension SDK. conn reads and discards a frame that is larger, or a frame
-with an unknown kind. Then it reads the next frame. conn ignores a data
-frame with a length of 0.
+The largest payload is 64 KiB (65536 bytes), the same limit as the
+extension SDK (`wire::MAX_FRAME`, ext-sdk 0.1.17). conn reads and discards
+a frame that is larger, or a frame with an unknown kind. Then it reads the
+next frame. conn ignores a data frame with a length of 0.
+
+The limit is 64 KiB because the MQTT client gives each packet 5 s to go
+into the socket. A 256 KiB frame needs about 400 kbit/s of upload for
+that, and weak cellular links are slower. On a simulated link with up to
+5% packet loss, the kernel took a 64 KiB frame in at most 2.8 s at
+64 kbit/s. A 256 KiB frame took 7.4 s at 256 kbit/s, which ends the
+session.
 
 ## Messages from conn to the extension
 
@@ -95,7 +102,14 @@ All messages from conn are kind 1.
 3. A `data_ack` from `cmd/<id>`. conn sends it to the extension when the
    `extension` field is the extension key.
 
-conn sends the server message unchanged, as compact JSON.
+conn sends the server message unchanged, as compact JSON. A message that
+is larger than 64 KiB as compact JSON is not sent, because the extension
+closes its socket on such a packet. For a command, conn publishes this
+result on `event/<id>`:
+
+```json
+{"type":"command_result","id":"<command id>","ok":false,"error":"command_too_large"}
+```
 
 A message for an extension without a socket goes to `[local_handler]`, as
 before. This includes commands with no extension prefix.
@@ -158,7 +172,7 @@ When this queue is full, conn stops reading the socket.
 
 Control events also share the data window (see the next section) with
 data frames. Each event counts its payload plus 4 KiB until the broker
-sends the PUBACK for it. Thus a full window holds at most 72 events. conn's
+sends the PUBACK for it. Thus a full window holds at most 18 events. conn's
 own messages (shadow, `update_result`, `tunnel_*` and the replies of conn)
 do not use the window. They wait behind at most one window of extension
 traffic. Events go before data frames.
@@ -170,24 +184,41 @@ does not read or change the payload.
 
 Data has its own queue, separate from the events of conn:
 
-1. Each extension can have at most 4 MiB of data in conn (payload bytes
-   plus 256 bytes for each frame). A frame counts from the socket read until
+1. Each extension can have at most 256 KiB of data in conn (payload bytes
+   plus 256 bytes for each frame), four frames of the largest size. Live
+   frames (for example a log stream) get no `data_ack`, so this is the
+   most data that can still go out after the extension stops a stream:
+   32 s at 64 kbit/s. A frame counts from the socket read until
    the broker sends the PUBACK for it, or until the MQTT session ends. When
    the budget is full, conn stops reading the socket of that extension.
 2. conn publishes data only when its own outbox and the event queue are
    empty.
 3. The data window limits the data and the events that the broker did not
-   acknowledge, for all extensions together: 288 KiB, with 32 KiB of it
+   acknowledge, for all extensions together: 72 KiB, with 8 KiB of it
    charged for each data frame. Thus it holds one frame of the largest
-   size, or up to 9 small frames. conn's own messages (shadow,
-   `tunnel_ack`, `update_result`) wait behind at most this much extension
+   size, or up to 8 small frames. The window holds at most 64 KiB of
+   payload. conn's own messages (shadow, `tunnel_ack`, `update_result`
+   and the replies of conn) wait behind at most this much extension
    traffic.
 4. conn never waits to publish data. If the MQTT request queue is full,
    conn drops the frame. The MQTT session continues. The extension sends
    the frame again when it gets no `data_ack`.
-5. The MQTT client gives each packet 5 s to go into the socket. Thus a link
-   must take one full data window (288 KiB) in 5 s, about 60 KiB/s
-   (480 kbit/s). On a slower link, keep the frames smaller.
+5. The MQTT client gives each packet 5 s to go into the socket. The
+   window has room for only one frame of the largest size (64 KiB), so a
+   frame waits until the frame before it is acknowledged. On a simulated
+   link with up to 5% packet loss, the kernel took a 64 KiB frame in at
+   most 1.2 s at 256 kbit/s and 2.8 s at 64 kbit/s.
+   The longest time that one of conn's own messages waits behind
+   extension traffic is the time to send one window (64 KiB of payload,
+   about 67 KiB with MQTT, TLS and TCP overhead):
+
+   | # | Upload | Without packet loss | With up to 5% packet loss |
+   |---|---|---|---|
+   | 1 | 256 kbit/s | about 2 s | about 4 s |
+   | 2 | 64 kbit/s | about 9 s | 9 to 13 s |
+
+   With the 256 KiB limit and its 288 KiB window, these were about 9 s and
+   34 s without packet loss, and the session ended below about 400 kbit/s.
 6. If the broker sends no PUBACK for a data frame or an extension event in
    120 s, conn writes an error to the log and ends the MQTT session, then
    connects again. The MQTT client cannot use the packet id of that
@@ -212,7 +243,7 @@ keeps the marker in `writing` after a failed artifact write, and in
 conn cannot parse does not hold data.
 
 conn also drops data frames that were in its queue when the update started.
-The data in the data window (at most 288 KiB) was already given to the MQTT
+The data in the data window (at most 64 KiB) was already given to the MQTT
 client, and it still goes out.
 conn counts the dropped frames and writes the total to the log when the
 update ends. The extension gets no `data_ack` for a dropped frame. Thus it

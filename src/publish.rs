@@ -18,16 +18,18 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Window cost of a data frame in addition to its payload. It limits the
 /// count of small frames in the window.
-const DATA_SLOT: usize = 32 << 10;
+const DATA_SLOT: usize = 8 << 10;
 /// Window cost of an extension or local handler event in addition to its
-/// payload. A full window then holds at most 72 events, fewer than the 100
+/// payload. A full window then holds at most 18 events, fewer than the 100
 /// publishes that rumqttc keeps in flight.
 const EVENT_SLOT: usize = 4 << 10;
 /// Unacknowledged extension data and events in the MQTT session, in bytes
-/// plus a slot cost for each publish: one frame of the largest size, or up
-/// to 9 small data frames. This bounds the extension traffic that conn's own
-/// messages can wait behind in rumqttc and on the link, and the data that
-/// can still go out after an update starts.
+/// plus a slot cost for each publish: one frame of the largest size (72 KiB
+/// in all), or up to 8 small data frames. Several frames in flight would
+/// add up to the same problem as one large frame on a slow link. This
+/// bounds the extension traffic that conn's own messages can wait behind in
+/// rumqttc and on the link (about 64 KiB of payload), and the data that can
+/// still go out after an update starts.
 pub const DATA_WINDOW: usize = crate::extensions::MAX_FRAME + DATA_SLOT;
 
 /// A data frame or event with no PUBACK after this ends the MQTT session.
@@ -335,6 +337,10 @@ mod tests {
         // Events: the largest fits the window, and a full window of small
         // ones stays under rumqttc's 100 publishes in flight.
         assert!(event_cost(crate::extensions::MAX_FRAME) as usize <= DATA_WINDOW);
-        assert!(DATA_WINDOW / event_cost(0) as usize <= 72);
+        assert!(DATA_WINDOW / event_cost(0) as usize <= 18);
+        // Sized for one frame of 64 KiB, not more (Lee on PR #38).
+        assert_eq!(crate::extensions::MAX_FRAME, 64 << 10);
+        assert_eq!(DATA_WINDOW, 72 << 10);
+        assert!(2 * window_cost(crate::extensions::MAX_FRAME / 2) as usize > DATA_WINDOW);
     }
 }

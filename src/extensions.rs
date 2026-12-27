@@ -46,8 +46,10 @@ pub const UPDATE_MARKER: &str = "/var/lib/avocado/pending-update.json";
 const SCAN: Duration = Duration::from_secs(5);
 /// Data budget for each extension: payload bytes plus `FRAME_COST` for each
 /// frame, from the socket read until the broker's PUBACK. When full, conn
-/// stops reading that extension's socket.
-pub const DATA_BYTES: usize = 4 << 20;
+/// stops reading that extension's socket. Four frames of the largest size:
+/// live log frames get no `data_ack`, so this is what can still upload
+/// after `logging.stream_stop` (32 s at 64 kbit/s).
+pub const DATA_BYTES: usize = 256 << 10;
 /// Budget charged for each data frame in addition to its payload. It covers
 /// the frame's metadata and key, so small frames cannot queue without limit.
 const FRAME_COST: usize = 256;
@@ -58,12 +60,14 @@ const UPDATE_POLL: Duration = if cfg!(test) {
     Duration::from_secs(1)
 };
 /// Largest frame accepted from an extension, the same limit as the extension
-/// SDK (`wire::MAX_FRAME`). rumqttc gives each packet 5 s to reach the
-/// socket, so a link must take a frame of this size in 5 s while the data
-/// window is full (see `publish::DATA_WINDOW`): about 60 KiB/s. Larger
-/// frames are read and discarded, and the stream continues.
-pub(crate) const MAX_FRAME: usize = 256 << 10;
+/// SDK (`wire::MAX_FRAME`, 0.1.17). rumqttc gives each packet 5 s to reach
+/// the socket. A 256 KiB frame needs about 400 kbit/s for that, which weak
+/// cellular links do not have. A 64 KiB frame stayed under 3 s at 64 kbit/s
+/// with 5% packet loss. Larger frames are read and discarded, and the
+/// stream continues. Commands larger than this are not sent to an extension.
+pub(crate) const MAX_FRAME: usize = 64 << 10;
 const _: () = assert!(MAX_FRAME + 1024 <= crate::mqtt::MAX_PACKET);
+const _: () = assert!(MAX_FRAME + FRAME_COST <= DATA_BYTES);
 /// Messages queued for each extension (conn to extension).
 const QUEUE: usize = 256;
 /// Messages held while an extension is unreachable. Oldest dropped beyond this.
@@ -212,10 +216,24 @@ impl Extensions {
             return false;
         };
         let id = command_id(msg);
+        let text = msg.to_string();
+        if text.len() > MAX_FRAME {
+            // The extension would close its socket on this packet.
+            warn!(
+                extension,
+                len = text.len(),
+                max = MAX_FRAME,
+                "message for the extension is too large, dropped"
+            );
+            if let Some(id) = id {
+                refuse(&self.events, id, "command_too_large");
+            }
+            return true;
+        }
         if let Some(id) = id {
             route.open(id);
         }
-        if route.tx.try_send(msg.to_string()).is_err() {
+        if route.tx.try_send(text).is_err() {
             warn!(extension, "extension queue full or closed, message dropped");
             if let Some(id) = id {
                 route.close(id);
@@ -346,22 +364,32 @@ fn command_id(msg: &serde_json::Value) -> Option<&serde_json::Value> {
 /// The `command_result` that tells Connect the extension cannot take the
 /// command, so Connect does not wait for it to expire.
 fn unavailable_result(id: Option<&serde_json::Value>) -> String {
+    error_result(id, "extension_unavailable")
+}
+
+fn error_result(id: Option<&serde_json::Value>, error: &str) -> String {
     serde_json::json!({
         "type": "command_result",
         "id": id,
         "ok": false,
-        "error": "extension_unavailable",
+        "error": error,
     })
     .to_string()
 }
 
-/// Publish `extension_unavailable` for a command that conn dropped. Never
-/// waits: when the event queue is full, a task waits for room. There is at
-/// most one such task for each command that conn got from the server.
+/// Publish `extension_unavailable` for a command that conn dropped.
 fn fail(events: &mpsc::Sender<String>, extension: &str, id: &serde_json::Value) {
     warn!(extension, %id, "extension command dropped, answering extension_unavailable");
+    refuse(events, id, "extension_unavailable");
+}
+
+/// Publish a failed `command_result` with `error` for a command that conn
+/// did not deliver. Never waits: when the event queue is full, a task waits
+/// for room. There is at most one such task for each command that conn got
+/// from the server.
+fn refuse(events: &mpsc::Sender<String>, id: &serde_json::Value, error: &str) {
     if let Err(mpsc::error::TrySendError::Full(result)) =
-        events.try_send(unavailable_result(Some(id)))
+        events.try_send(error_result(Some(id), error))
     {
         let events = events.clone();
         tokio::spawn(async move {
@@ -1241,10 +1269,10 @@ pub(crate) mod tests {
         recv(&mut s).await;
         // 1-byte frames. By payload bytes alone the budget takes all of
         // them. With FRAME_COST it takes about DATA_BYTES / FRAME_COST. The
-        // rest (16 times that, about 1.5 MiB) is far more than a socket
-        // buffer holds, so the write cannot complete while nothing is read.
+        // rest (about 1.5 MiB) is far more than a socket buffer holds, so
+        // the write cannot complete while nothing is read.
         let budget_frames = DATA_BYTES / (1 + FRAME_COST);
-        let n = 16 * DATA_BYTES / FRAME_COST;
+        let n = DATA_BYTES - 1;
         let mut buf = Vec::with_capacity(n * 6);
         for _ in 0..n {
             buf.extend_from_slice(&[2, 0, 0, 0, 1, b'x']);
@@ -1317,6 +1345,27 @@ pub(crate) mod tests {
             result_for(&next_event(&mut f.events).await),
             Some(json!("q2"))
         );
+    }
+
+    /// The extension SDK closes its socket on a packet over MAX_FRAME, so
+    /// conn answers such a command itself and does not send it.
+    #[tokio::test]
+    async fn a_command_over_the_frame_limit_is_refused_not_sent() {
+        let mut f = fake("toolarge");
+        let (tx, mut rx) = mpsc::channel(4);
+        f.extensions.insert_route("logging", tx);
+        let big = json!({"type":"command","id":"b1","command":"logging.fetch",
+            "params":{"units":["x".repeat(MAX_FRAME)]}});
+        assert!(f.extensions.route(&big));
+        let reply: Value = serde_json::from_str(&next_event(&mut f.events).await).unwrap();
+        assert_eq!(
+            reply,
+            json!({"type":"command_result","id":"b1","ok":false,"error":"command_too_large"})
+        );
+        assert!(rx.try_recv().is_err(), "the command is not sent");
+        let small = json!({"type":"command","id":"s1","command":"logging.boots"});
+        assert!(f.extensions.route(&small));
+        assert_eq!(rx.try_recv().unwrap(), small.to_string());
     }
 
     #[tokio::test]

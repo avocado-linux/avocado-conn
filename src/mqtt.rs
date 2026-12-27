@@ -1819,19 +1819,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Lee on PR #38: a 256 KiB frame cannot reach the broker in rumqttc's
+    /// 5 s timeout below about 400 kbit/s. At 256 kbit/s (32 KiB/s) the
+    /// session must stay up, and conn's own reply waits behind one window.
+    #[tokio::test]
+    async fn a_256_kbit_link_keeps_the_session_and_control_waits_under_4_s() {
+        let broker = fake_broker(Some(32 << 10), true).await;
+        let (session, listener, dir) = device(broker.port, "cell");
+        let _taken = flood(listener);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut worst = Duration::ZERO;
+        for i in 0..4 {
+            worst = worst.max(round_trip(&broker, &format!("k{i}")).await);
+            assert!(!session.is_finished(), "session ended: {:?}", session.await);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert!(worst < Duration::from_secs(4), "control waited {worst:?}");
+        assert!(broker.seen.lock().unwrap().data > 0, "data flows");
+        session.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn large_control_events_do_not_hold_up_conns_own_messages() {
-        // The broker reads 128 KiB/s. The extension sends 200 KiB events as
-        // fast as conn reads them.
-        let broker = fake_broker(Some(128 << 10), true).await;
+        // The broker reads 32 KiB/s (256 kbit/s). The extension sends events
+        // of the largest size as fast as conn reads them.
+        let broker = fake_broker(Some(32 << 10), true).await;
         let (session, listener, dir) = device(broker.port, "bigctl");
         tokio::spawn(async move {
             let (mut s, _) = listener.accept().await.unwrap();
-            let ev = serde_json::json!({"type": "logging.x", "pad": "a".repeat(200 << 10)});
+            let pad = "a".repeat(crate::extensions::MAX_FRAME - 64);
+            let ev = serde_json::json!({"type": "logging.x", "pad": pad});
             let ev = ev.to_string();
             let mut frame = vec![1u8];
             frame.extend_from_slice(&(ev.len() as u32).to_be_bytes());
             frame.extend_from_slice(ev.as_bytes());
+            assert!(ev.len() <= crate::extensions::MAX_FRAME);
             while s.write_all(&frame).await.is_ok() {}
         });
         tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -1869,7 +1892,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1500)).await;
         // One unacknowledged frame of the largest size fills the window.
         assert_eq!(broker.seen.lock().unwrap().data, 1);
-        // The budget stays held: conn takes the 4 MiB budget, the window,
+        // The budget stays held: conn takes the 256 KiB budget, the window,
         // and what fits in the socket buffer, then stops reading.
         let budget = crate::extensions::DATA_BYTES / crate::extensions::MAX_FRAME;
         let n = taken.load(Ordering::Relaxed);
