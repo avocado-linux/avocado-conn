@@ -255,7 +255,7 @@ pub async fn connect_and_run(
                         if let Some(v) = root_version {
                             shadow["root_version"] = serde_json::json!(v);
                         }
-                        crate::os_release::add_target(&mut shadow);
+                        crate::os_release::add_target(&mut shadow, crate::os_release::target());
                         client
                             .publish(&event_topic, QoS::AtLeastOnce, false, shadow.to_string())
                             .await?;
@@ -517,7 +517,7 @@ async fn handle_server_message(
                                 "tunnels": rat.load(Ordering::Relaxed),
                                 "keepalive_secs": keepalive,
                             });
-                            crate::os_release::add_target(&mut shadow);
+                            crate::os_release::add_target(&mut shadow, crate::os_release::target());
                             if let Some(v) = new_rv {
                                 info!(root_version = v, "re-read root version after update");
                                 shadow["root_version"] = serde_json::json!(v);

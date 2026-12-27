@@ -121,7 +121,7 @@ pub async fn run(
                         "tunnels": now_available,
                         "keepalive_secs": keepalive,
                     });
-                    crate::os_release::add_target(&mut shadow);
+                    crate::os_release::add_target(&mut shadow, crate::os_release::target());
                     if let Some(v) = mqtt::varlink_get_root_version(&avocadoctl).await {
                         shadow["root_version"] = serde_json::json!(v);
                     }

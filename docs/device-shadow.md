@@ -21,8 +21,12 @@ a runtime update, and when the availability of `rat` changes.
 
 The target is the same value as the avocado-cli target, for example
 `raspberrypi4` or `qemux86-64`. conn reads it from the `AVOCADO_TARGET` line
-of `/etc/os-release`. If that file does not exist, conn reads
-`/usr/lib/os-release`. Quoted values are accepted.
+of `/usr/lib/os-release`. Quoted values are accepted.
+
+conn does not read `/etc/os-release`. On Avocado OS it is a symlink to
+`/usr/lib/os-release`, but a merged configuration extension can replace it
+with a different file. systemd-sysext does not merge an extension that
+contains `/usr/lib/os-release`, so that file always comes from the OS.
 
 conn reads the target once at start. The target changes only with an OS
 update, and conn restarts after an OS update.

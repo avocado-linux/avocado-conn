@@ -5,9 +5,11 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
-/// os-release(5): `/etc/os-release` wins; `/usr/lib/os-release` is the
-/// fallback when it does not exist.
-const PATHS: [&str; 2] = ["/etc/os-release", "/usr/lib/os-release"];
+/// The OS file. `/etc/os-release` is a symlink to it, but a merged
+/// configuration extension can replace `/etc/os-release` with its own file.
+/// systemd-sysext refuses an extension that contains `/usr/lib/os-release`,
+/// so only this file is read.
+const PATH: &str = "/usr/lib/os-release";
 
 static TARGET: OnceLock<Option<String>> = OnceLock::new();
 
@@ -15,12 +17,15 @@ static TARGET: OnceLock<Option<String>> = OnceLock::new();
 /// `AVOCADO_TARGET` (older images).
 pub fn target() -> Option<&'static str> {
     TARGET
-        .get_or_init(|| {
-            let path = PATHS.iter().map(Path::new).find(|p| p.exists())?;
-            let text = std::fs::read_to_string(path).ok()?;
-            value(&text, "AVOCADO_TARGET")
-        })
+        .get_or_init(|| read_target(Path::new(PATH)))
         .as_deref()
+}
+
+/// `AVOCADO_TARGET` from the os-release file at `path`, or `None` when the
+/// file cannot be read or has no value.
+fn read_target(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    value(&text, "AVOCADO_TARGET")
 }
 
 /// The value of `key` in os-release text: `KEY=value`, with optional single
@@ -52,9 +57,10 @@ fn value(text: &str, key: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-/// Add `"target"` to a shadow when the image reports one.
-pub fn add_target(shadow: &mut serde_json::Value) {
-    if let Some(t) = target() {
+/// Add `"target"` to a shadow when there is a target. Callers pass
+/// [`target()`].
+pub fn add_target(shadow: &mut serde_json::Value, target: Option<&str>) {
+    if let Some(t) = target {
         shadow["target"] = serde_json::json!(t);
     }
 }
@@ -92,6 +98,44 @@ mod tests {
         assert_eq!(value("#AVOCADO_TARGET=x", "AVOCADO_TARGET"), None);
         // Other keys that end the same way do not match.
         assert_eq!(value("MY_AVOCADO_TARGET=x", "AVOCADO_TARGET"), None);
+    }
+
+    #[test]
+    fn the_os_file_is_the_one_extensions_cannot_replace() {
+        // systemd-confext merges over /etc, so /etc/os-release can come from
+        // an extension. systemd-sysext refuses an extension that ships
+        // /usr/lib/os-release, so this file is always the OS file.
+        assert_eq!(PATH, "/usr/lib/os-release");
+    }
+
+    #[test]
+    fn reads_the_target_from_a_file() {
+        let dir = std::env::temp_dir().join(format!("conn-os-release-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("os-release");
+        std::fs::write(&path, "ID=avocado\nAVOCADO_TARGET=raspberrypi5\n").unwrap();
+        assert_eq!(read_target(&path).as_deref(), Some("raspberrypi5"));
+        std::fs::write(&path, "ID=avocado\n").unwrap();
+        assert_eq!(read_target(&path), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(read_target(&path), None);
+    }
+
+    #[test]
+    fn add_target_sets_the_target_key() {
+        let mut shadow = serde_json::json!({"type": "shadow"});
+        add_target(&mut shadow, Some("qemux86-64"));
+        assert_eq!(
+            shadow,
+            serde_json::json!({"type": "shadow", "target": "qemux86-64"})
+        );
+    }
+
+    #[test]
+    fn add_target_without_a_target_leaves_the_shadow_as_it_is() {
+        let mut shadow = serde_json::json!({"type": "shadow"});
+        add_target(&mut shadow, None);
+        assert_eq!(shadow, serde_json::json!({"type": "shadow"}));
     }
 
     #[test]
