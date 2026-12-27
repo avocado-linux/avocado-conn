@@ -97,7 +97,8 @@ pub async fn run(
     // publishes an updated shadow if the value changes. This handles both
     // boot races (rat starts after conn) and runtime restarts of rat. If the
     // startup probe missed rat, the first few re-probes come fast: after an OTA
-    // activation conn can start before rat binds its socket.
+    // activation conn can start before rat binds its socket. A change in the
+    // set of extension sockets also publishes an updated shadow.
     {
         let rat = rat_available.clone();
         let socket_path = rat_socket_path.clone();
@@ -106,31 +107,52 @@ pub async fn run(
         let avocadoctl = avocadoctl_socket.clone();
         let rt_cfg = runtime.clone();
         let mut fast_left = if initial { 0 } else { FAST_RAT_PROBES };
+        let mut keys = extensions.keys();
+        keys.borrow_and_update();
         tokio::spawn(async move {
+            let probe = tokio::time::sleep(next_rat_probe_delay(&mut fast_left));
+            tokio::pin!(probe);
+            let mut keys_open = true;
             loop {
-                tokio::time::sleep(next_rat_probe_delay(&mut fast_left)).await;
-                let now_available = probe_rat(&socket_path).await;
-                if now_available {
-                    fast_left = 0;
+                tokio::select! {
+                    _ = &mut probe => {
+                        probe
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + next_rat_probe_delay(&mut fast_left));
+                        let now_available = probe_rat(&socket_path).await;
+                        if now_available {
+                            fast_left = 0;
+                        }
+                        let was_available = rat.load(Ordering::Relaxed);
+                        if now_available == was_available {
+                            continue;
+                        }
+                        info!(
+                            was = was_available,
+                            now = now_available,
+                            "rat availability changed"
+                        );
+                        rat.store(now_available, Ordering::Relaxed);
+                    }
+                    changed = keys.changed(), if keys_open => {
+                        if changed.is_err() {
+                            keys_open = false;
+                            continue;
+                        }
+                        info!(extensions = ?*keys.borrow_and_update(), "extension sockets changed");
+                    }
                 }
-                let was_available = rat.load(Ordering::Relaxed);
-                if now_available != was_available {
-                    info!(
-                        was = was_available,
-                        now = now_available,
-                        "rat availability changed"
-                    );
-                    rat.store(now_available, Ordering::Relaxed);
-                    // Publish updated shadow so the server knows immediately.
-                    let shadow = crate::shadow::current_shadow(
-                        &avocadoctl,
-                        now_available,
-                        keepalive,
-                        rt_cfg.as_ref(),
-                    )
-                    .await;
-                    let _ = tx.send(shadow.to_string());
-                }
+                // Publish updated shadow so the server knows immediately.
+                let extension_keys = keys.borrow().clone();
+                let shadow = crate::shadow::current_shadow(
+                    &avocadoctl,
+                    rat.load(Ordering::Relaxed),
+                    keepalive,
+                    &extension_keys,
+                    rt_cfg.as_ref(),
+                )
+                .await;
+                let _ = tx.send(shadow.to_string());
             }
         });
     }

@@ -251,6 +251,7 @@ pub async fn connect_and_run(
                         let shadow = crate::shadow::build_shadow(
                             rat_available.load(Ordering::Relaxed),
                             keepalive_secs,
+                            &extensions.keys().borrow(),
                             runtime.as_ref(),
                             root_version,
                         );
@@ -512,10 +513,12 @@ async fn handle_server_message(
                 let runtime_clone = _runtime.clone();
                 let keepalive = keepalive_secs;
                 let rat = rat_available.clone();
+                let keys = extensions.keys();
                 tokio::spawn(UPDATES.drain(slot, move || {
                     let (socket, tuf, jwt, artifacts) =
                         (socket.clone(), tuf.clone(), jwt.clone(), artifacts.clone());
                     let (tx, runtime_clone, rat) = (tx.clone(), runtime_clone.clone(), rat.clone());
+                    let keys = keys.clone();
                     async move {
                     let event = match varlink_add_from_url(&socket, &tuf, &jwt, Some(&artifacts))
                         .await
@@ -523,10 +526,12 @@ async fn handle_server_message(
                         Ok(()) => {
                             info!("runtime update applied successfully");
                             // Re-read root version and active runtime after update, send updated shadow
+                            let extension_keys = keys.borrow().clone();
                             let shadow = crate::shadow::current_shadow(
                                 &socket,
                                 rat.load(Ordering::Relaxed),
                                 keepalive,
+                                &extension_keys,
                                 runtime_clone.as_ref(),
                             )
                             .await;

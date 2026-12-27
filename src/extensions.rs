@@ -84,6 +84,7 @@ type Routes = Arc<Mutex<HashMap<String, mpsc::Sender<String>>>>;
 pub struct Extensions {
     routes: Routes,
     connected: watch::Sender<bool>,
+    keys: watch::Receiver<Vec<String>>,
     data: mpsc::Receiver<Frame>,
     /// Data frames dropped for an update, logged by the pump.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -125,10 +126,12 @@ impl Extensions {
             marker,
             dropped: dropped.clone(),
         };
-        tokio::spawn(scan_loop(dir, scan, routes.clone(), ctx));
+        let (keys_tx, keys) = watch::channel(Vec::new());
+        tokio::spawn(scan_loop(dir, scan, routes.clone(), keys_tx, ctx));
         Self {
             routes,
             connected,
+            keys,
             data,
             dropped,
         }
@@ -150,6 +153,12 @@ impl Extensions {
             warn!(extension, "extension queue full or closed, message dropped");
         }
         true
+    }
+
+    /// Keys of the extensions with a socket, sorted, for the shadow. The
+    /// receiver sees a change only when the set changes.
+    pub fn keys(&self) -> watch::Receiver<Vec<String>> {
+        self.keys.clone()
     }
 
     /// Record the MQTT state. Each extension gets `conn_state` when it changes.
@@ -327,10 +336,25 @@ fn scan(dir: &Path) -> BTreeSet<String> {
 }
 
 /// Keep one connection task for each socket in `dir`.
-async fn scan_loop(dir: PathBuf, period: Duration, routes: Routes, ctx: Ctx) {
+async fn scan_loop(
+    dir: PathBuf,
+    period: Duration,
+    routes: Routes,
+    keys: watch::Sender<Vec<String>>,
+    ctx: Ctx,
+) {
     let mut tasks: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
     loop {
         let found = scan(&dir);
+        // A BTreeSet iterates in order, so the list is sorted.
+        let list: Vec<String> = found.iter().cloned().collect();
+        keys.send_if_modified(|k| {
+            let changed = *k != list;
+            if changed {
+                *k = list;
+            }
+            changed
+        });
         tasks.retain(|extension, task| {
             let keep = found.contains(extension) && !task.is_finished();
             if !keep {
@@ -744,6 +768,34 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("route not removed");
+    }
+
+    #[tokio::test]
+    async fn keys_list_the_sockets_sorted_and_change_only_with_the_set() {
+        let f = fake("keys");
+        let mut keys = f.extensions.keys();
+        assert!(keys.borrow_and_update().is_empty());
+        let _obs = tokio::net::UnixListener::bind(f.dir.join("observability.sock")).unwrap();
+        let _log = tokio::net::UnixListener::bind(f.dir.join("logging.sock")).unwrap();
+        // Not sockets, or not valid keys: not listed.
+        std::fs::write(f.dir.join("notes.sock"), "").unwrap();
+        let _bad = tokio::net::UnixListener::bind(f.dir.join("Bad.sock")).unwrap();
+        while keys.borrow_and_update().len() != 2 {
+            tokio::time::timeout(Duration::from_secs(5), keys.changed())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(*keys.borrow(), ["logging", "observability"]);
+        // Several scans with the same set: no change.
+        let same = tokio::time::timeout(Duration::from_millis(150), keys.changed()).await;
+        assert!(same.is_err(), "no change without a new set");
+        std::fs::remove_file(f.dir.join("logging.sock")).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), keys.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*keys.borrow_and_update(), ["observability"]);
     }
 
     #[tokio::test]
