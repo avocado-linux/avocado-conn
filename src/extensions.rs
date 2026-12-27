@@ -356,11 +356,17 @@ fn unavailable_result(id: Option<&serde_json::Value>) -> String {
 }
 
 /// Publish `extension_unavailable` for a command that conn dropped. Never
-/// waits: when the event queue is full, the result is dropped and logged.
+/// waits: when the event queue is full, a task waits for room. There is at
+/// most one such task for each command that conn got from the server.
 fn fail(events: &mpsc::Sender<String>, extension: &str, id: &serde_json::Value) {
     warn!(extension, %id, "extension command dropped, answering extension_unavailable");
-    if events.try_send(unavailable_result(Some(id))).is_err() {
-        warn!(extension, %id, "event queue full, extension_unavailable not sent");
+    if let Err(mpsc::error::TrySendError::Full(result)) =
+        events.try_send(unavailable_result(Some(id)))
+    {
+        let events = events.clone();
+        tokio::spawn(async move {
+            let _ = events.send(result).await;
+        });
     }
 }
 
@@ -1323,6 +1329,31 @@ pub(crate) mod tests {
             result_for(&next_event(&mut f.events).await),
             Some(json!("g1"))
         );
+    }
+
+    #[tokio::test]
+    async fn every_open_command_gets_extension_unavailable_when_the_socket_goes() {
+        let mut f = fake("many");
+        let path = f.dir.join("logging.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let (mut s, _) = listener.accept().await.unwrap();
+        recv(&mut s).await;
+        // More open commands than the event queue (64) takes.
+        let n = 200;
+        for i in 0..n {
+            let id = format!("m{i}");
+            assert!(
+                f.extensions
+                    .route(&json!({"type":"command","id":id,"command":"logging.boots"}))
+            );
+            recv(&mut s).await;
+        }
+        std::fs::remove_file(&path).unwrap();
+        let mut ids = BTreeSet::new();
+        while ids.len() < n {
+            let id = result_for(&next_event(&mut f.events).await).expect("a result");
+            ids.insert(id.as_str().unwrap().to_string());
+        }
     }
 
     #[tokio::test]
