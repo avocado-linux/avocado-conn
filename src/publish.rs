@@ -7,10 +7,12 @@
 //! request order, and `Acks` (in the eventloop task) takes one tag for each
 //! `Outgoing::Publish`. A data frame's tag holds its permits until the
 //! PUBACK for its packet id. When the session ends, the permits are released.
+//! A frame with no PUBACK after `ACK_DEADLINE` ends the session.
 
 use rumqttc::{AsyncClient, ClientError, Event, Outgoing, Packet, QoS};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Window cost of a data frame in addition to its payload. It limits the
@@ -22,6 +24,15 @@ const DATA_SLOT: usize = 32 << 10;
 /// in rumqttc and on the link, and the data that can still go out after an
 /// update starts.
 pub const DATA_WINDOW: usize = crate::extensions::MAX_FRAME + DATA_SLOT;
+
+/// A data frame with no PUBACK after this ends the MQTT session. rumqttc
+/// keeps its packet id taken, so the frame would hold the window, and later
+/// the request queue, until the session ends.
+pub const ACK_DEADLINE: Duration = if cfg!(test) {
+    Duration::from_secs(5)
+} else {
+    Duration::from_secs(120)
+};
 
 /// Window cost of a data frame with `len` payload bytes.
 pub fn window_cost(len: usize) -> u32 {
@@ -46,24 +57,30 @@ impl Held {
 /// One tag for each publish request, in request order. `Some` for a data
 /// frame.
 type Tags = Arc<Mutex<VecDeque<Option<Held>>>>;
+/// Data frames sent and not acknowledged, by packet id, with the time they
+/// went out.
+type Unacked = Arc<Mutex<HashMap<u16, (Instant, Held)>>>;
 
 pub struct Publisher {
     client: AsyncClient,
     tags: Tags,
+    unacked: Unacked,
     window: Arc<Semaphore>,
 }
 
 impl Publisher {
     pub fn new(client: AsyncClient) -> (Self, Acks) {
         let tags: Tags = Default::default();
+        let unacked: Unacked = Default::default();
         let acks = Acks {
             tags: tags.clone(),
-            unacked: HashMap::new(),
+            unacked: unacked.clone(),
             collided: None,
         };
         let publisher = Self {
             client,
             tags,
+            unacked,
             window: Arc::new(Semaphore::new(DATA_WINDOW)),
         };
         (publisher, acks)
@@ -113,13 +130,20 @@ impl Publisher {
     pub fn window(&self) -> Arc<Semaphore> {
         self.window.clone()
     }
+
+    /// How long the oldest unacknowledged data frame has waited for its
+    /// PUBACK. `None` when every data frame is acknowledged.
+    pub fn oldest_unacked(&self) -> Option<Duration> {
+        let unacked = self.unacked.lock().unwrap();
+        unacked.values().map(|(at, _)| at.elapsed()).max()
+    }
 }
 
 /// Matches packet ids to data frames. Lives in the eventloop task and sees
 /// every event.
 pub struct Acks {
     tags: Tags,
-    unacked: HashMap<u16, Held>,
+    unacked: Unacked,
     /// A publish that waits for its packet id (rumqttc `AwaitAck`). rumqttc
     /// reads no new request until it goes out.
     collided: Option<(u16, Option<Held>)>,
@@ -139,7 +163,8 @@ impl Acks {
                 if let Some(held) = held
                     && *pkid != 0
                 {
-                    self.unacked.insert(*pkid, held);
+                    let now = Instant::now();
+                    self.unacked.lock().unwrap().insert(*pkid, (now, held));
                 }
             }
             Event::Outgoing(Outgoing::AwaitAck(pkid)) => {
@@ -147,7 +172,7 @@ impl Acks {
                 self.collided = Some((*pkid, held));
             }
             Event::Incoming(Packet::PubAck(ack)) => {
-                self.unacked.remove(&ack.pkid);
+                self.unacked.lock().unwrap().remove(&ack.pkid);
             }
             _ => {}
         }
@@ -174,7 +199,7 @@ mod tests {
         let tags: Tags = Default::default();
         let acks = Acks {
             tags: tags.clone(),
-            unacked: HashMap::new(),
+            unacked: Default::default(),
             collided: None,
         };
         (acks, tags)

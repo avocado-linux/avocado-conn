@@ -175,6 +175,11 @@ Data has its own queue, separate from the events of conn:
 5. The MQTT client gives each packet 5 s to go into the socket. Thus a link
    must take one full data window (288 KiB) in 5 s, about 60 KiB/s
    (480 kbit/s). On a slower link, keep the frames smaller.
+6. If the broker sends no PUBACK for a data frame in 120 s, conn writes an
+   error to the log and ends the MQTT session, then connects again. The
+   MQTT client cannot use the packet id of that frame again in the same
+   session, so without this the frame would stop all extension data, and
+   later conn's own messages.
 
 ## Updates
 

@@ -125,6 +125,14 @@ fn tunnel_ack_and_configure(tunnel_id: &str, prep: &TunnelPrep, cfg: &TunnelConf
 /// a ceiling, not an allocation; steady-state memory is unchanged.
 pub(crate) const MAX_PACKET: usize = 1 << 20;
 
+/// How often the connection loop checks for a data frame past
+/// `publish::ACK_DEADLINE`.
+const ACK_CHECK: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(5)
+};
+
 #[allow(clippy::too_many_arguments)]
 pub async fn connect_and_run(
     cfg: &MqttConfig,
@@ -238,6 +246,7 @@ pub async fn connect_and_run(
     // An extension data frame that waits for room in the data window.
     let mut data: Option<crate::extensions::Frame> = None;
     let window = client.window();
+    let mut ack_check = tokio::time::interval(ACK_CHECK);
 
     loop {
         tokio::select! {
@@ -340,8 +349,11 @@ pub async fn connect_and_run(
             // A frame is published only when it fits in the data window, and
             // its permits stay held until its PUBACK. The publish never
             // waits: when rumqttc's queue is full, the frame is dropped (the
-            // extension sends it again after its ack timeout). Data never
-            // ends the session.
+            // extension sends it again after its ack timeout). Data can still
+            // end the session in two cases: a frame with no PUBACK after
+            // `publish::ACK_DEADLINE`, and a link too slow to take a full
+            // window in rumqttc's 5 s flush timeout (see
+            // docs/extension-sockets.md).
             Some(frame) = extensions.next_data(), if data.is_none() && outbox.is_empty() && handler_events.is_empty() => {
                 data = Some(frame);
             }
@@ -358,6 +370,15 @@ pub async fn connect_and_run(
                 let held = crate::publish::Held::new(frame.budget, window);
                 if !client.try_publish_data(&topic, frame.payload, held) {
                     warn!(extension = %frame.extension, "MQTT request queue full, extension data frame dropped");
+                }
+            }
+            _ = ack_check.tick() => {
+                if let Some(age) = client.oldest_unacked()
+                    && age >= crate::publish::ACK_DEADLINE
+                {
+                    error!(?age, "no PUBACK for an extension data frame, ending the MQTT session");
+                    el_task.abort();
+                    bail!("no PUBACK for an extension data frame in {age:?}");
                 }
             }
             _ = shutdown.changed() => {
@@ -1666,6 +1687,25 @@ mod tests {
         assert!(worst < Duration::from_secs(4), "control waited {worst:?}");
         assert!(broker.seen.lock().unwrap().data > 0, "data flows");
         session.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_data_frame_without_a_puback_ends_the_session_at_the_deadline() {
+        let broker = fake_broker(None, false).await;
+        let (session, listener, dir) = device(broker.port, "deadline");
+        let (mut s, _) = listener.accept().await.unwrap();
+        s.write_all(&[2, 0, 0, 0, 1, b'x']).await.unwrap();
+        let ended = tokio::time::timeout(
+            crate::publish::ACK_DEADLINE + Duration::from_secs(3),
+            session,
+        )
+        .await
+        .expect("the session ends")
+        .unwrap();
+        let err = ended.expect_err("an error").to_string();
+        assert!(err.contains("PUBACK"), "{err}");
+        assert_eq!(broker.seen.lock().unwrap().data, 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 
