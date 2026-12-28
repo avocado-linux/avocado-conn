@@ -150,18 +150,18 @@ pub async fn connect_and_run(
     // Query active runtime from avocadoctl (overrides config if available)
     let listed = varlink_get_runtime_state(avocadoctl_socket).await;
     outcome.lock().unwrap().note_listing(listed.as_ref());
-    let (runtime, pending_runtime) = match listed {
-        Some(RuntimeState { active, pending }) => {
+    let runtime = match listed {
+        Some(RuntimeState { active, .. }) => {
             if let Some(rt) = &active {
                 info!(runtime_name = ?rt.name, runtime_version = ?rt.version, "read active runtime from avocadoctl");
             }
-            (active.or(runtime), pending)
+            active.or(runtime)
         }
         None => {
             if runtime.is_some() {
                 info!("using runtime from config");
             }
-            (runtime, None)
+            runtime
         }
     };
     let device_id = &cfg.username;
@@ -257,8 +257,8 @@ pub async fn connect_and_run(
                         // after this shadow, so a slow avocadoctl cannot hold
                         // up commands or shutdown.
                         let (shadow, guard) = {
-                            let (rat, runtime, pending_runtime) =
-                                (rat_available.clone(), runtime.clone(), pending_runtime.clone());
+                            let (rat, runtime, state) =
+                                (rat_available.clone(), runtime.clone(), outcome.clone());
                             connect_outcome(
                                 outcome,
                                 avocadoctl_bin,
@@ -269,7 +269,7 @@ pub async fn connect_and_run(
                                         keepalive_secs,
                                         root_version,
                                         runtime.as_ref(),
-                                        pending_runtime.as_ref(),
+                                        cached_pending(&state).as_ref(),
                                         trial,
                                     )
                                 },
@@ -569,7 +569,7 @@ async fn handle_server_message(
                                     .as_ref()
                                     .and_then(|st| st.active.as_ref())
                                     .or(runtime_clone.as_ref()),
-                                new_state.as_ref().and_then(|st| st.pending.as_ref()),
+                                cached_pending(&outcome).as_ref(),
                                 trial.as_ref(),
                             );
                             let _ = tx.send(shadow.to_string());
@@ -1034,11 +1034,14 @@ impl OutcomeWatch {
 /// What the device last told Connect about its update outcome, shared by
 /// every publisher so each change goes out exactly once. `trial` is the last
 /// trial a read reported; an unreadable status leaves it alone, because
-/// dropping `trial` from a shadow tells Connect the trial is over.
+/// dropping `trial` from a shadow tells Connect the trial is over. `pending`
+/// follows the same rule for the runtime that waits for a reboot.
 #[derive(Debug, Default)]
 pub struct OutcomeState {
     watch: OutcomeWatch,
     pub(crate) trial: Option<Trial>,
+    /// The runtime the last readable listing showed waiting for a reboot.
+    pending: Option<RuntimeConfig>,
     /// A runtime waits for a reboot, as of the last listing or update reply.
     reboot_pending: bool,
 }
@@ -1069,10 +1072,11 @@ impl OutcomeState {
         }
     }
 
-    /// Note whether a listing names a runtime that waits for a reboot. An
+    /// Note the runtime a listing shows waiting for a reboot, if any. An
     /// unreadable listing proves nothing, so it changes nothing.
     pub fn note_listing(&mut self, listed: Option<&RuntimeState>) {
         if let Some(listed) = listed {
+            self.pending = listed.pending.clone();
             self.reboot_pending = listed.pending.is_some();
         }
     }
@@ -1086,6 +1090,11 @@ pub type SharedOutcome = Arc<Mutex<OutcomeState>>;
 /// The trial in the cached state, for a shadow that must not run avocadoctl.
 pub fn cached_trial(state: &SharedOutcome) -> Option<Trial> {
     state.lock().unwrap().trial.clone()
+}
+
+/// The runtime last known to wait for a reboot, for a shadow.
+pub fn cached_pending(state: &SharedOutcome) -> Option<RuntimeConfig> {
+    state.lock().unwrap().pending.clone()
 }
 
 /// True while a runtime waits for a reboot or is in its health trial, so
@@ -1146,6 +1155,7 @@ pub async fn refresh_trial(state: &SharedOutcome, bin: &str) -> Option<Trial> {
 /// returned shadow carries the cached trial and goes out first. The status
 /// read runs on a task that queues a shadow, if the trial turned out
 /// different, then the `update_outcome` event on `tx`, and ends with the guard.
+/// `shadow` may lock `state`, so it is never called with the lock held.
 pub async fn connect_outcome(
     state: &SharedOutcome,
     bin: &str,
@@ -1153,11 +1163,12 @@ pub async fn connect_outcome(
     shadow: impl Fn(Option<&Trial>) -> serde_json::Value + Send + 'static,
 ) -> (serde_json::Value, AbortOnDrop) {
     // A new connection publishes the current record again; the trial is kept.
-    let first = {
+    let trial = {
         let mut state = state.lock().unwrap();
         state.watch = OutcomeWatch::default();
-        shadow(state.trial.as_ref())
+        state.trial.clone()
     };
+    let first = shadow(trial.as_ref());
     let (state, bin) = (state.clone(), bin.to_string());
     let task = tokio::spawn(async move {
         let (seen, failed) = check_shared(&state, &bin).await;
@@ -2447,6 +2458,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_hold_is_on_after_an_update_that_needs_a_reboot() {
+        let _guard = STUB_LOCK.lock().await;
         // Neither the listing nor the status can be read; the reply says enough.
         let state = SharedOutcome::default();
         after_update(&state, NO_AVOCADOCTL, true, None).await;
@@ -2455,6 +2467,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_hold_is_on_after_an_update_that_left_a_runtime_pending() {
+        let _guard = STUB_LOCK.lock().await;
         let state = SharedOutcome::default();
         after_update(&state, NO_AVOCADOCTL, false, Some(&listed(true))).await;
         assert!(update_hold(&state));
@@ -2462,6 +2475,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_hold_stays_off_after_an_update_that_is_already_active() {
+        let _guard = STUB_LOCK.lock().await;
         let state = SharedOutcome::default();
         after_update(&state, NO_AVOCADOCTL, false, Some(&listed(false))).await;
         assert!(!update_hold(&state));
@@ -2474,6 +2488,163 @@ mod tests {
         let state = shared_with(None);
         let seen = after_update(&state, bin.to_str().unwrap(), false, None).await;
         assert_eq!(seen, Some(trial("R2", "u-3")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn pending_r2() -> serde_json::Value {
+        serde_json::json!({
+            "runtime_id": "R2", "runtime_name": "app", "runtime_version": "2.0.0"
+        })
+    }
+
+    #[tokio::test]
+    async fn pending_reboot_survives_a_failed_listing_after_an_update() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _guard = STUB_LOCK.lock().await;
+        let dir = std::env::temp_dir().join(format!("pending-update-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("avocadoctl.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        // Applies the update, then closes every other call unanswered.
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                conn.read_to_end(&mut request).await.unwrap();
+                if String::from_utf8_lossy(&request).contains("AddFromUrl") {
+                    conn.write_all(br#"{"parameters":{"rebootRequired":true}}"#)
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        let state = SharedOutcome::default();
+        state.lock().unwrap().note_listing(Some(&listed(true)));
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
+        handle_server_message(
+            r#"{"type":0}"#,
+            &mut HashMap::new(),
+            &TunnelConfig::default(),
+            &Arc::new(Mutex::new(HashMap::new())),
+            &Arc::new(AtomicBool::new(false)),
+            "",
+            "",
+            Some("https://tuf.invalid/"),
+            Some("https://artifacts.invalid/"),
+            &None,
+            sock.to_str().unwrap(),
+            NO_AVOCADOCTL,
+            &out_tx,
+            30,
+            &state,
+            None,
+        )
+        .await;
+        let sent = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+            .await
+            .expect("a shadow in time")
+            .unwrap();
+        let shadow: serde_json::Value = serde_json::from_str(&sent).unwrap();
+        assert_eq!(shadow["type"], "shadow");
+        assert_eq!(shadow["pending_reboot"], pending_r2());
+        server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Run one connection whose avocadoctl socket is missing, so every listing
+    /// fails, against a broker on `listener`.
+    fn spawn_connection(
+        listener: &tokio::net::TcpListener,
+        bin: &str,
+        state: &SharedOutcome,
+    ) -> tokio::task::JoinHandle<()> {
+        let cfg = MqttConfig {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            username: "dev-1".into(),
+            password: "p".into(),
+            client_id: "dev-1".into(),
+            tls: Some(false),
+        };
+        let (bin, state) = (bin.to_string(), state.clone());
+        tokio::spawn(async move {
+            let (tx, mut outbox) = tokio::sync::mpsc::unbounded_channel();
+            let (_handler_tx, mut handler_events) = tokio::sync::mpsc::channel(1);
+            let (_shutdown_tx, mut shutdown) = tokio::sync::watch::channel(false);
+            let _ = connect_and_run(
+                &cfg,
+                30,
+                TunnelConfig::default(),
+                Default::default(),
+                &mut outbox,
+                &mut handler_events,
+                &tx,
+                &mut shutdown,
+                Arc::new(AtomicBool::new(false)),
+                "",
+                None,
+                None,
+                None,
+                "/nonexistent/pending/avocadoctl.sock",
+                &bin,
+                &state,
+                None,
+            )
+            .await;
+        })
+    }
+
+    #[tokio::test]
+    async fn pending_reboot_survives_a_failed_listing_on_reconnect() {
+        let _guard = STUB_LOCK.lock().await;
+        let state = SharedOutcome::default();
+        state.lock().unwrap().note_listing(Some(&listed(true)));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connection = spawn_connection(&listener, NO_AVOCADOCTL, &state);
+        let sent = tokio::time::timeout(
+            Duration::from_secs(10),
+            broker_messages(listener, "event/dev-1", 1),
+        )
+        .await
+        .expect("a shadow in time");
+        connection.abort();
+        assert_eq!(sent[0]["type"], "shadow");
+        assert_eq!(sent[0]["pending_reboot"], pending_r2());
+    }
+
+    #[tokio::test]
+    async fn pending_reboot_found_during_the_connect_check_is_in_its_shadow() {
+        let _guard = STUB_LOCK.lock().await;
+        // The status read says it started, then waits for the go-ahead.
+        let (dir, bin) = stub_script(
+            "midcheck",
+            &format!(
+                ": > \"$0.started\"\nwhile [ ! -e \"$0.go\" ]; do sleep 0.01; done\ncat <<'EOF'\n{TRIAL_STATUS}\nEOF"
+            ),
+        );
+        let state = SharedOutcome::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connection = spawn_connection(&listener, bin.to_str().unwrap(), &state);
+        let broker = tokio::spawn(broker_messages(listener, "event/dev-1", 2));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !dir.join("avocadoctl.started").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the status read started");
+        // An update leaves a runtime pending while the read is running.
+        state.lock().unwrap().note_listing(Some(&listed(true)));
+        std::fs::write(dir.join("avocadoctl.go"), "").unwrap();
+        let sent = tokio::time::timeout(Duration::from_secs(10), broker)
+            .await
+            .expect("two shadows in time")
+            .unwrap();
+        connection.abort();
+        assert!(!sent[0].as_object().unwrap().contains_key("pending_reboot"));
+        assert_eq!(sent[1]["trial"]["update_id"], "u-3");
+        assert_eq!(sent[1]["pending_reboot"], pending_r2());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

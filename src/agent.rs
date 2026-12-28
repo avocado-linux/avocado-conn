@@ -31,16 +31,19 @@ async fn probe_rat(socket_path: &str) -> bool {
 const OUTCOME_CHECK_SECS: u64 = 15;
 
 /// Build the device shadow from the live avocadoctl state. `trial` is passed
-/// in from the shared outcome state, so no status read runs here.
+/// in from the shared outcome state, so no status read runs here. The listing
+/// goes into `outcome`, which keeps the pending runtime when it is unreadable.
 async fn current_shadow(
     rat: bool,
     keepalive_secs: u64,
     avocadoctl_socket: &str,
     config_runtime: Option<&RuntimeConfig>,
+    outcome: &mqtt::SharedOutcome,
     trial: Option<&Trial>,
 ) -> serde_json::Value {
     let root_version = mqtt::varlink_get_root_version(avocadoctl_socket).await;
     let state = mqtt::varlink_get_runtime_state(avocadoctl_socket).await;
+    outcome.lock().unwrap().note_listing(state.as_ref());
     mqtt::build_shadow(
         rat,
         keepalive_secs,
@@ -49,7 +52,7 @@ async fn current_shadow(
             .as_ref()
             .and_then(|st| st.active.as_ref())
             .or(config_runtime),
-        state.as_ref().and_then(|st| st.pending.as_ref()),
+        mqtt::cached_pending(outcome).as_ref(),
         trial,
     )
 }
@@ -210,6 +213,7 @@ pub async fn run(
                         keepalive,
                         &avocadoctl,
                         rt_cfg.as_ref(),
+                        &outcome,
                         trial.as_ref(),
                     )
                     .await;
@@ -256,6 +260,7 @@ pub async fn run(
                     let keepalive = intervals.keepalive_secs;
                     let state = outcome.clone();
                     let checked = outcome.clone();
+                    let listed = outcome.clone();
                     outcome_loop(
                         Duration::from_secs(OUTCOME_CHECK_SECS),
                         state,
@@ -269,12 +274,14 @@ pub async fn run(
                             let socket = socket.clone();
                             let rat = rat.clone();
                             let cfg_runtime = cfg_runtime.clone();
+                            let listed = listed.clone();
                             async move {
                                 current_shadow(
                                     rat.load(Ordering::Relaxed),
                                     keepalive,
                                     &socket,
                                     cfg_runtime.as_ref(),
+                                    &listed,
                                     trial.as_ref(),
                                 )
                                 .await
@@ -588,14 +595,15 @@ mod tests {
         let state = mqtt::SharedOutcome::default();
         state.lock().unwrap().trial = Some(trial("R2", "u-3"));
         let socket = sock.to_string_lossy().to_string();
+        let listed = state.clone();
         let handle = tokio::spawn(outcome_loop(
             Duration::from_secs(OUTCOME_CHECK_SECS),
             state,
             tx,
             || async { seen(Some(event("u-3")), None) },
             move |trial: Option<Trial>| {
-                let socket = socket.clone();
-                async move { current_shadow(false, 30, &socket, None, trial.as_ref()).await }
+                let (socket, listed) = (socket.clone(), listed.clone());
+                async move { current_shadow(false, 30, &socket, None, &listed, trial.as_ref()).await }
             },
         ));
         let mut next = async || {
@@ -646,5 +654,59 @@ mod tests {
         tokio::time::advance(Duration::from_secs(120)).await;
         settle().await;
         assert_eq!(checks.load(Ordering::SeqCst), 1);
+    }
+
+    /// An avocadoctl socket that answers each call with the next of `replies`
+    /// and closes the connection unanswered on `None`.
+    fn scripted_avocadoctl(
+        dir: &std::path::Path,
+        replies: Vec<Option<&'static str>>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let sock = dir.join("avocadoctl.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let task = tokio::spawn(async move {
+            for reply in replies {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                conn.read_to_end(&mut request).await.unwrap();
+                if let Some(reply) = reply {
+                    conn.write_all(reply.as_bytes()).await.unwrap();
+                }
+            }
+        });
+        (sock.to_string_lossy().to_string(), task)
+    }
+
+    #[tokio::test]
+    async fn pending_reboot_stays_in_the_shadow_until_a_listing_without_it() {
+        const PENDING: &str = r#"{"parameters":{"runtimes":[{"id":"R1","active":true},{"id":"R2","pendingReboot":true,"runtime":{"name":"app","version":"2.0.0"}}]}}"#;
+        const DONE: &str = r#"{"parameters":{"runtimes":[{"id":"R2","active":true}]}}"#;
+        let dir = std::env::temp_dir().join(format!("conn-pending-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Each shadow asks for the root version, then for the listing.
+        let (socket, server) = scripted_avocadoctl(
+            &dir,
+            vec![None, Some(PENDING), None, None, None, Some(DONE)],
+        );
+        let state = mqtt::SharedOutcome::default();
+        let mut shadows = Vec::new();
+        for _ in 0..3 {
+            shadows.push(current_shadow(false, 30, &socket, None, &state, None).await);
+        }
+        server.await.unwrap();
+        let r2 = serde_json::json!({
+            "runtime_id": "R2", "runtime_name": "app", "runtime_version": "2.0.0"
+        });
+        assert_eq!(shadows[0]["pending_reboot"], r2);
+        assert_eq!(shadows[1]["pending_reboot"], r2, "the failed List kept it");
+        assert!(
+            !shadows[2]
+                .as_object()
+                .unwrap()
+                .contains_key("pending_reboot")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
