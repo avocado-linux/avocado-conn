@@ -10,6 +10,10 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- A runtime update that fails to fetch is retried after 30 s, 1 min, 2 min
+  and 5 min before `update_result` reports the failure. Without this, a moment
+  of no DNS left the device waiting for Connect to send the update again, ten
+  minutes or more later. Other failures are reported at once.
 - Reboot-pending reporting. When avocadoctl applies an update and reports
   `rebootRequired: true` (it is waiting for a reboot, e.g. under
   `reboot = "manual"`), `update_result` carries `success: true` and
