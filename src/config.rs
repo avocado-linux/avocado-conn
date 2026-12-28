@@ -32,6 +32,10 @@ pub struct AgentConfig {
     /// Default: "unix:/run/avocado/avocadoctl.sock"
     #[serde(default = "default_avocadoctl_socket")]
     pub avocadoctl_socket: String,
+    /// avocadoctl binary run for operations that go through its CLI.
+    /// Default: "avocadoctl" (resolved through PATH).
+    #[serde(default = "default_avocadoctl_bin")]
+    pub avocadoctl_bin: String,
 
     /// Claim token for initial device provisioning.
     /// If present and no saved credentials exist, the daemon will self-claim
@@ -98,6 +102,10 @@ fn default_api_url() -> String {
 
 fn default_avocadoctl_socket() -> String {
     "unix:/run/avocado/avocadoctl.sock".to_string()
+}
+
+fn default_avocadoctl_bin() -> String {
+    "avocadoctl".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -209,6 +217,7 @@ impl Default for AgentConfig {
             artifacts_url: None,
             runtime: None,
             avocadoctl_socket: default_avocadoctl_socket(),
+            avocadoctl_bin: default_avocadoctl_bin(),
             claim_token: None,
             claim_token_file: None,
             remove_claim_token_file: false,
@@ -434,6 +443,36 @@ fn sync_dir(dir: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn load_toml(name: &str, body: &str) -> AgentConfig {
+        let dir = std::env::temp_dir().join(format!("conn-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("config.toml");
+        fs::write(&conf, body).unwrap();
+        AgentConfig::load(&conf).unwrap()
+    }
+
+    #[test]
+    fn config_avocadoctl_bin_absent_defaults_to_avocadoctl() {
+        let cfg = load_toml("bin-absent", "");
+        assert_eq!(cfg.avocadoctl_bin, "avocadoctl");
+    }
+
+    #[test]
+    fn config_avocadoctl_bin_set_value_is_used() {
+        let cfg = load_toml(
+            "bin-set",
+            "avocadoctl_bin = \"/usr/local/bin/avocadoctl\"\n",
+        );
+        assert_eq!(cfg.avocadoctl_bin, "/usr/local/bin/avocadoctl");
+    }
+
+    #[test]
+    fn config_avocadoctl_bin_leaves_the_socket_default_unchanged() {
+        let cfg = load_toml("bin-socket", "avocadoctl_bin = \"/opt/avocadoctl\"\n");
+        assert_eq!(cfg.avocadoctl_socket, "unix:/run/avocado/avocadoctl.sock");
+    }
 
     #[test]
     fn a_relative_data_dir_syncs_the_current_directory() {

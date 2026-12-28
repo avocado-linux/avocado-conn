@@ -8,6 +8,63 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- A runtime update that fails to fetch is retried after 30 s, 1 min, 2 min
+  and 5 min before `update_result` reports the failure. Without this, a moment
+  of no DNS left the device waiting for Connect to send the update again, ten
+  minutes or more later. Other failures are reported at once.
+- Reboot-pending reporting. When avocadoctl applies an update and reports
+  `rebootRequired: true` (it is waiting for a reboot, e.g. under
+  `reboot = "manual"`), `update_result` carries `success: true` and
+  `"reboot_required": true`, and the "runtime update applied successfully"
+  log line records `reboot_required`. While a runtime waits for a reboot,
+  the device shadow (the shadow sent on connect, after an update and
+  when rat availability changes) carries
+  `pending_reboot: {runtime_id, runtime_name, runtime_version}`.
+  The `runtime_*` fields keep naming the running runtime. Both keys are
+  absent when nothing is pending. When the runtime list cannot be read, the
+  shadow keeps the `pending_reboot` conn last knew. Its three fields are null
+  when an update asked for a reboot and the list has not named the runtime
+  yet. conn does not keep the value across its own restart: until the list is
+  read again, the shadow has no `pending_reboot`.
+- `reboot_required` in `update_result` is for the server: conn publishes that
+  event only on `event/<device_id>`. A client on the device that waits for the
+  reboot must read `rebootRequired` in avocadoctl's own reply instead. Under
+  `reboot = "manual"` the device stays up, so `success: true` does not mean the
+  new OS is running. While the reboot is pending the shadow still carries
+  `pending_reboot`, even when no runtime is active.
+- A refusal with the avocadoctl error `RebootPending` is reported with
+  `success: false` and an error beginning `RebootPending: <runtime id>`.
+- An avocadoctl that does not send `rebootRequired` behaves as before: no
+  `reboot_required` in `update_result` and no `pending_reboot` in the shadow.
+- Update outcome reporting. conn reads `avocadoctl --output json update
+  status` and publishes an `update_outcome` event
+  (`{type, update_id, outcome, runtime_id, recorded_at}`) after the shadow on
+  every connection, and again within 15 seconds of a change while connected.
+  A record that has not changed is not published twice. While a runtime is in
+  its health trial the shadow carries `trial: {runtime_id, update_id}`, and
+  the `runtime_*` fields keep naming the active runtime; a shadow is sent when
+  a trial starts or ends. A failed or timed-out status read is logged once and
+  changes nothing. When avocadoctl reports a `deployment_id`, the event and the
+  shadow's `trial` carry it, so the server can match them with the deployment
+  that caused the update.
+- The `avocadoctl_bin` setting names the avocadoctl command that is run for
+  the update status. It defaults to `avocadoctl`.
+- A refusal with the avocadoctl error `RuntimeRejected` is reported as an
+  `update_result` with `success: false` and an error beginning
+  `RuntimeRejected: <runtime id>`.
+- An older avocadoctl that has no `update status` command, or reports no
+  outcome record, behaves as before: no `update_outcome` event and no `trial`
+  in the shadow.
+
+### Security
+
+- Bump `x25519-dalek` to 3 (`curve25519-dalek` 5.1.0) for RUSTSEC-2026-0620,
+  and `serde_json` to 1.0.157 for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
+  RUSTSEC-2026-0659.
+- Bump `tokio` to 1.53.3 for RUSTSEC-2026-0386.
+
 ## [0.3.0] - 2026-11-16
 
 ### Added

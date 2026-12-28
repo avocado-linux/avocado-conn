@@ -17,6 +17,11 @@ data_dir = "/var/lib/avocado/connect"
 # Connect API endpoint
 api_url = "https://connect.example.com"
 
+# avocadoctl varlink socket and binary. Both are optional; these are the
+# defaults. The binary is resolved through PATH unless an absolute path is given.
+# avocadoctl_socket = "unix:/run/avocado/avocadoctl.sock"
+# avocadoctl_bin = "avocadoctl"
+
 # ---------------------------------------------------------------------------
 # Self-provisioning (option 1)
 # ---------------------------------------------------------------------------
