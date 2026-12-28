@@ -41,9 +41,9 @@ const WRITE_TIMEOUT: Duration = if cfg!(test) {
 };
 
 /// Event types avocado-conn itself publishes. A handler may not emit these,
-/// so a local process cannot forge tunnel or shadow state.
+/// so a local process cannot forge tunnel, shadow or update state.
 fn reserved_event(ty: &str) -> bool {
-    ty == "shadow" || ty == "update_result" || ty.starts_with("tunnel_")
+    matches!(ty, "shadow" | "update_result" | "update_outcome") || ty.starts_with("tunnel_")
 }
 
 /// Validate one line from the handler: must be a JSON object with a string
@@ -190,6 +190,7 @@ mod tests {
         assert!(outbound(r#"{"type":"shadow","tunnels":true}"#).is_none());
         assert!(outbound(r#"{"type":"tunnel_close","tunnel_id":"x"}"#).is_none());
         assert!(outbound(r#"{"type":"update_result","success":true}"#).is_none());
+        assert!(outbound(r#"{"type":"update_outcome","outcome":"rolled_back"}"#).is_none());
         assert!(outbound(r#"{"type":0}"#).is_none());
         assert!(outbound("not json").is_none());
         assert!(outbound(r#"["type"]"#).is_none());

@@ -7,6 +7,7 @@ use tracing::{info, warn};
 
 use crate::config::{IntervalConfig, MqttConfig, RuntimeConfig, TunnelConfig};
 use crate::mqtt;
+use crate::outcome::Trial;
 
 /// Fast re-probes after a missed startup probe; a device without the tunnels
 /// extension spends about 10 s on these, then settles into the 30 s cadence.
@@ -26,6 +27,88 @@ async fn probe_rat(socket_path: &str) -> bool {
     tokio::net::UnixStream::connect(socket_path).await.is_ok()
 }
 
+/// How often the update outcome is re-read while connected.
+const OUTCOME_CHECK_SECS: u64 = 15;
+
+/// Build the device shadow from the live avocadoctl state. `trial` is passed
+/// in from the shared outcome state, so no status read runs here.
+async fn current_shadow(
+    rat: bool,
+    keepalive_secs: u64,
+    avocadoctl_socket: &str,
+    config_runtime: Option<&RuntimeConfig>,
+    trial: Option<&Trial>,
+) -> serde_json::Value {
+    let root_version = mqtt::varlink_get_root_version(avocadoctl_socket).await;
+    let state = mqtt::varlink_get_runtime_state(avocadoctl_socket).await;
+    mqtt::build_shadow(
+        rat,
+        keepalive_secs,
+        root_version,
+        state
+            .as_ref()
+            .and_then(|st| st.active.as_ref())
+            .or(config_runtime),
+        state.as_ref().and_then(|st| st.pending.as_ref()),
+        trial,
+    )
+}
+
+/// Every `period`, run `check` and queue what `state` says is new: a shadow
+/// when the trial appeared or ended, then the `update_outcome` event. The
+/// connection does its own first read, so none runs here at once. `state` is
+/// shared with every other publisher, so a trial or record another path
+/// already sent is not sent again, and a failed check proves nothing and
+/// changes nothing.
+async fn outcome_loop<C, CF, S, SF>(
+    period: Duration,
+    state: mqtt::SharedOutcome,
+    tx: tokio::sync::mpsc::UnboundedSender<String>,
+    mut check: C,
+    shadow: S,
+) where
+    C: FnMut() -> CF,
+    CF: std::future::Future<Output = (mqtt::Observation, bool)>,
+    S: Fn(Option<Trial>) -> SF,
+    SF: std::future::Future<Output = serde_json::Value>,
+{
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let (seen, failed) = check().await;
+        let update = state.lock().unwrap().apply(seen, failed);
+        if let Some(trial) = update.trial
+            && tx.send(shadow(trial).await.to_string()).is_err()
+        {
+            return;
+        }
+        if let Some(event) = update.event
+            && tx.send(event.to_string()).is_err()
+        {
+            return;
+        }
+    }
+}
+
+/// Aborts the task when dropped, so it cannot outlive its scope.
+pub(crate) struct AbortOnDrop(pub(crate) tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Run `checks` for exactly as long as `connection` runs.
+async fn while_connected<T>(
+    checks: impl std::future::Future<Output = ()> + Send + 'static,
+    connection: impl std::future::Future<Output = T>,
+) -> T {
+    let _checks = AbortOnDrop(tokio::spawn(checks));
+    connection.await
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     mqtt_cfg: MqttConfig,
@@ -36,6 +119,7 @@ pub async fn run(
     artifacts_url: Option<String>,
     runtime: Option<RuntimeConfig>,
     avocadoctl_socket: String,
+    avocadoctl_bin: String,
     local_handler_socket: Option<String>,
 ) -> Result<()> {
     let initial = probe_rat(&tunnel_config.rat_socket_path).await;
@@ -56,6 +140,13 @@ pub async fn run(
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
     let rat_socket_path = tunnel_config.rat_socket_path.clone();
+
+    // What the device last reported about its update outcome, shared by every
+    // task that publishes a shadow or an outcome and kept across reconnects.
+    let outcome = mqtt::SharedOutcome::default();
+    // Read the trial before anything can publish a shadow: conn restarts on
+    // the updates that open a trial, and a shadow without one says it is over.
+    mqtt::refresh_trial(&outcome, &avocadoctl_bin).await;
 
     // Optional local handler bridge; None leaves message handling unchanged.
     // Its events get their own bounded queue so a chatty handler can't grow
@@ -94,6 +185,7 @@ pub async fn run(
         let tx = outbox_tx.clone();
         let keepalive = intervals.keepalive_secs;
         let avocadoctl = avocadoctl_socket.clone();
+        let outcome = outcome.clone();
         let rt_cfg = runtime.clone();
         let mut fast_left = if initial { 0 } else { FAST_RAT_PROBES };
         tokio::spawn(async move {
@@ -112,18 +204,15 @@ pub async fn run(
                     );
                     rat.store(now_available, Ordering::Relaxed);
                     // Publish updated shadow so the server knows immediately.
-                    let root_version = mqtt::varlink_get_root_version(&avocadoctl).await;
-                    let state = mqtt::varlink_get_runtime_state(&avocadoctl).await;
-                    let shadow = mqtt::build_shadow(
+                    let trial = mqtt::cached_trial(&outcome);
+                    let shadow = current_shadow(
                         now_available,
                         keepalive,
-                        root_version,
-                        state
-                            .as_ref()
-                            .and_then(|st| st.active.as_ref())
-                            .or(rt_cfg.as_ref()),
-                        state.as_ref().and_then(|st| st.pending.as_ref()),
-                    );
+                        &avocadoctl,
+                        rt_cfg.as_ref(),
+                        trial.as_ref(),
+                    )
+                    .await;
                     let _ = tx.send(shadow.to_string());
                 }
             }
@@ -138,7 +227,7 @@ pub async fn run(
         let outbox_tx_loop = outbox_tx.clone();
         async move {
             loop {
-                match mqtt::connect_and_run(
+                let connection = mqtt::connect_and_run(
                     &mqtt_cfg,
                     intervals.keepalive_secs,
                     tunnel_config.clone(),
@@ -153,10 +242,48 @@ pub async fn run(
                     artifacts_url.as_deref(),
                     runtime.clone(),
                     &avocadoctl_socket,
+                    &avocadoctl_bin,
+                    &outcome,
                     local_handler.as_ref(),
-                )
-                .await
-                {
+                );
+                // Outcome checks live only as long as the connection and start
+                // over, with their own watch, on every reconnect.
+                let checks = {
+                    let bin = avocadoctl_bin.clone();
+                    let socket = avocadoctl_socket.clone();
+                    let rat = rat_available.clone();
+                    let cfg_runtime = runtime.clone();
+                    let keepalive = intervals.keepalive_secs;
+                    let state = outcome.clone();
+                    let checked = outcome.clone();
+                    outcome_loop(
+                        Duration::from_secs(OUTCOME_CHECK_SECS),
+                        state,
+                        outbox_tx_loop.clone(),
+                        move || {
+                            let bin = bin.clone();
+                            let checked = checked.clone();
+                            async move { mqtt::check_shared(&checked, &bin).await }
+                        },
+                        move |trial: Option<Trial>| {
+                            let socket = socket.clone();
+                            let rat = rat.clone();
+                            let cfg_runtime = cfg_runtime.clone();
+                            async move {
+                                current_shadow(
+                                    rat.load(Ordering::Relaxed),
+                                    keepalive,
+                                    &socket,
+                                    cfg_runtime.as_ref(),
+                                    trial.as_ref(),
+                                )
+                                .await
+                            }
+                        },
+                    )
+                };
+                let result = while_connected(checks, connection).await;
+                match result {
                     Ok(()) => {
                         info!("MQTT connection closed cleanly");
                     }
@@ -226,5 +353,297 @@ mod tests {
         assert_eq!(delays, [2, 2, 2, 2, 2, 30, 30]);
         // rat found at startup: straight to the normal cadence.
         assert_eq!(next_rat_probe_delay(&mut 0).as_secs(), 30);
+    }
+
+    use crate::outcome::Trial;
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicUsize;
+
+    fn trial(runtime: &str, update: &str) -> Trial {
+        Trial {
+            runtime_id: runtime.to_string(),
+            update_id: update.to_string(),
+        }
+    }
+
+    fn event(update_id: &str) -> serde_json::Value {
+        serde_json::json!({"type": "update_outcome", "update_id": update_id})
+    }
+
+    fn seen(event: Option<serde_json::Value>, trial: Option<Trial>) -> (mqtt::Observation, bool) {
+        (
+            mqtt::Observation {
+                event,
+                trial,
+                newly_failed: false,
+            },
+            false,
+        )
+    }
+
+    /// Spawns the check loop on a script of results; the last result repeats.
+    /// `initial` is the trial the connection already published, as in the
+    /// shared state `connect_outcome` fills. Returns the receiver of what the
+    /// loop published and the number of checks run.
+    fn spawn_loop_from(
+        initial: Option<Trial>,
+        script: Vec<(mqtt::Observation, bool)>,
+    ) -> (
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let checks = Arc::new(AtomicUsize::new(0));
+        let queue = Arc::new(Mutex::new(VecDeque::from(script)));
+        let counter = checks.clone();
+        let state = mqtt::SharedOutcome::default();
+        state.lock().unwrap().trial = initial;
+        let handle = tokio::spawn(outcome_loop(
+            Duration::from_secs(OUTCOME_CHECK_SECS),
+            state,
+            tx,
+            move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let mut q = queue.lock().unwrap();
+                let next = if q.len() > 1 {
+                    q.pop_front().unwrap()
+                } else {
+                    // The last result repeats, its event only once.
+                    let (o, f) = q.front_mut().unwrap();
+                    (
+                        mqtt::Observation {
+                            event: o.event.take(),
+                            trial: o.trial.clone(),
+                            newly_failed: false,
+                        },
+                        *f,
+                    )
+                };
+                async move { next }
+            },
+            |trial: Option<Trial>| async move {
+                serde_json::json!({
+                    "type": "shadow",
+                    "trial": trial.map(|t| t.update_id),
+                })
+            },
+        ));
+        (rx, checks, handle)
+    }
+
+    fn spawn_loop(
+        script: Vec<(mqtt::Observation, bool)>,
+    ) -> (
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        spawn_loop_from(None, script)
+    }
+
+    /// Lets spawned tasks run without moving the paused clock.
+    async fn settle() {
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn drain(rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> Vec<serde_json::Value> {
+        let mut out = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            out.push(serde_json::from_str(&m).unwrap());
+        }
+        out
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outcome_agent_a_changed_record_is_published_within_15_seconds() {
+        let (mut rx, _checks, handle) = spawn_loop(vec![seen(Some(event("u-9")), None)]);
+        settle().await;
+        tokio::time::advance(Duration::from_secs(14)).await;
+        settle().await;
+        assert!(drain(&mut rx).is_empty());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        settle().await;
+        assert_eq!(drain(&mut rx), vec![event("u-9")]);
+        handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outcome_agent_an_unchanged_record_publishes_nothing() {
+        let (mut rx, checks, handle) = spawn_loop_from(
+            Some(trial("R2", "u-3")),
+            vec![seen(None, Some(trial("R2", "u-3")))],
+        );
+        settle().await;
+        for _ in 0..4 {
+            tokio::time::advance(Duration::from_secs(15)).await;
+            settle().await;
+        }
+        assert_eq!(
+            checks.load(Ordering::SeqCst),
+            4,
+            "one check every 15 s, none at connect"
+        );
+        assert!(drain(&mut rx).is_empty());
+        handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outcome_agent_an_ended_trial_produces_a_shadow_without_trial() {
+        let (mut rx, _checks, handle) =
+            spawn_loop_from(Some(trial("R2", "u-3")), vec![seen(None, None)]);
+        settle().await;
+        tokio::time::advance(Duration::from_secs(15)).await;
+        settle().await;
+        assert_eq!(
+            drain(&mut rx),
+            vec![serde_json::json!({"type": "shadow", "trial": null})]
+        );
+        handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outcome_agent_a_new_trial_produces_a_shadow_with_it_before_the_event() {
+        let (mut rx, _checks, handle) =
+            spawn_loop(vec![seen(Some(event("u-3")), Some(trial("R2", "u-3")))]);
+        settle().await;
+        tokio::time::advance(Duration::from_secs(15)).await;
+        settle().await;
+        assert_eq!(
+            drain(&mut rx),
+            vec![
+                serde_json::json!({"type": "shadow", "trial": "u-3"}),
+                event("u-3")
+            ]
+        );
+        handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outcome_agent_a_failed_check_does_not_end_the_trial() {
+        let failed = {
+            let (o, _) = seen(None, None);
+            (o, true)
+        };
+        let (mut rx, _checks, handle) = spawn_loop_from(Some(trial("R2", "u-3")), vec![failed]);
+        settle().await;
+        for _ in 0..3 {
+            tokio::time::advance(Duration::from_secs(15)).await;
+            settle().await;
+        }
+        assert!(drain(&mut rx).is_empty());
+        handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outcome_state_a_trial_another_path_started_has_its_end_published_once() {
+        // The post-update path or the connection put the trial in the shared
+        // state; the loop never saw it start but must still report its end.
+        let (mut rx, _checks, handle) =
+            spawn_loop_from(Some(trial("R2", "u-3")), vec![seen(None, None)]);
+        settle().await;
+        for _ in 0..4 {
+            tokio::time::advance(Duration::from_secs(15)).await;
+            settle().await;
+        }
+        assert_eq!(
+            drain(&mut rx),
+            vec![serde_json::json!({"type": "shadow", "trial": null})],
+            "one shadow for the end, nothing on the later checks"
+        );
+        handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outcome_state_a_trial_another_path_already_sent_is_not_sent_again() {
+        let (mut rx, _checks, handle) = spawn_loop_from(
+            Some(trial("R2", "u-3")),
+            vec![seen(None, Some(trial("R2", "u-3")))],
+        );
+        settle().await;
+        tokio::time::advance(Duration::from_secs(15)).await;
+        settle().await;
+        assert!(drain(&mut rx).is_empty());
+        handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outcome_agent_a_hung_varlink_socket_does_not_hold_back_the_event() {
+        let dir = std::env::temp_dir().join(format!("conn-varlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("avocadoctl.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        // Accept and hold every connection without ever answering.
+        let hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                held.push(listener.accept().await.unwrap());
+            }
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let state = mqtt::SharedOutcome::default();
+        state.lock().unwrap().trial = Some(trial("R2", "u-3"));
+        let socket = sock.to_string_lossy().to_string();
+        let handle = tokio::spawn(outcome_loop(
+            Duration::from_secs(OUTCOME_CHECK_SECS),
+            state,
+            tx,
+            || async { seen(Some(event("u-3")), None) },
+            move |trial: Option<Trial>| {
+                let socket = socket.clone();
+                async move { current_shadow(false, 30, &socket, None, trial.as_ref()).await }
+            },
+        ));
+        let mut next = async || {
+            let m = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+                .await
+                .expect("published although the socket hangs")
+                .expect("channel open");
+            serde_json::from_str::<serde_json::Value>(&m).unwrap()
+        };
+        assert_eq!(
+            next().await,
+            serde_json::json!({"type": "shadow", "tunnels": false, "keepalive_secs": 30})
+        );
+        assert_eq!(next().await, event("u-3"));
+        handle.abort();
+        hold.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outcome_agent_no_check_runs_before_or_after_the_connection() {
+        let checks = Arc::new(AtomicUsize::new(0));
+        let counter = checks.clone();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let checking = outcome_loop(
+            Duration::from_secs(OUTCOME_CHECK_SECS),
+            mqtt::SharedOutcome::default(),
+            tx,
+            move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async { seen(None, None) }
+            },
+            |_t: Option<Trial>| async { serde_json::json!({}) },
+        );
+        // Not connected yet: the loop has not been started.
+        tokio::time::advance(Duration::from_secs(60)).await;
+        settle().await;
+        assert_eq!(checks.load(Ordering::SeqCst), 0);
+
+        let during = while_connected(checking, async {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            checks.load(Ordering::SeqCst)
+        })
+        .await;
+        assert_eq!(during, 1, "one tick at 15 s, none at connect");
+
+        // Connection over: nothing may run, however long it stays down.
+        tokio::time::advance(Duration::from_secs(120)).await;
+        settle().await;
+        assert_eq!(checks.load(Ordering::SeqCst), 1);
     }
 }
