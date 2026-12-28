@@ -42,8 +42,9 @@ async fn current_shadow(
     trial: Option<&Trial>,
 ) -> serde_json::Value {
     let root_version = mqtt::varlink_get_root_version(avocadoctl_socket).await;
+    let ticket = mqtt::start_listing(outcome);
     let state = mqtt::varlink_get_runtime_state(avocadoctl_socket).await;
-    outcome.lock().unwrap().note_listing(state.as_ref());
+    outcome.lock().unwrap().note_listing(ticket, state.as_ref());
     mqtt::build_shadow(
         rat,
         keepalive_secs,
@@ -707,6 +708,47 @@ mod tests {
                 .unwrap()
                 .contains_key("pending_reboot")
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn pending_reboot_is_not_cleared_by_a_slower_older_listing() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = std::env::temp_dir().join(format!("conn-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("avocadoctl.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let socket = sock.to_string_lossy().to_string();
+        let state = mqtt::SharedOutcome::default();
+        let shared = state.clone();
+        let shadow =
+            tokio::spawn(
+                async move { current_shadow(false, 30, &socket, None, &shared, None).await },
+            );
+        // The root version goes unanswered; the listing is held.
+        drop(listener.accept().await.unwrap());
+        let (mut held, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        held.read_to_end(&mut request).await.unwrap();
+        // A listing asked for later, after an update, names a pending runtime.
+        let ticket = mqtt::start_listing(&state);
+        let newer = mqtt::RuntimeState {
+            active: None,
+            pending: Some(RuntimeConfig {
+                id: Some("R2".into()),
+                name: None,
+                version: None,
+            }),
+        };
+        state.lock().unwrap().note_listing(ticket, Some(&newer));
+        held.write_all(br#"{"parameters":{"runtimes":[{"id":"R1","active":true}]}}"#)
+            .await
+            .unwrap();
+        drop(held);
+        let shadow = shadow.await.unwrap();
+        assert_eq!(shadow["runtime_id"], "R1");
+        assert_eq!(shadow["pending_reboot"]["runtime_id"], "R2");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

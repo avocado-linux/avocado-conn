@@ -148,8 +148,12 @@ pub async fn connect_and_run(
         info!(root_version = v, "read root.json version from avocadoctl");
     }
     // Query active runtime from avocadoctl (overrides config if available)
+    let ticket = start_listing(outcome);
     let listed = varlink_get_runtime_state(avocadoctl_socket).await;
-    outcome.lock().unwrap().note_listing(listed.as_ref());
+    outcome
+        .lock()
+        .unwrap()
+        .note_listing(ticket, listed.as_ref());
     let runtime = match listed {
         Some(RuntimeState { active, .. }) => {
             if let Some(rt) = &active {
@@ -547,6 +551,7 @@ async fn handle_server_message(
                             );
                             // Re-read root version and active runtime after update, send updated shadow
                             let new_rv = varlink_get_root_version(&socket).await;
+                            let ticket = start_listing(&outcome);
                             let new_state = varlink_get_runtime_state(&socket).await;
                             if let Some(v) = new_rv {
                                 info!(root_version = v, "re-read root version after update");
@@ -558,6 +563,7 @@ async fn handle_server_message(
                                 &outcome,
                                 &bin,
                                 reply.reboot_required,
+                                ticket,
                                 new_state.as_ref(),
                             )
                             .await;
@@ -1040,10 +1046,12 @@ impl OutcomeWatch {
 pub struct OutcomeState {
     watch: OutcomeWatch,
     pub(crate) trial: Option<Trial>,
-    /// The runtime the last readable listing showed waiting for a reboot.
+    /// The runtime that waits for a reboot, as of the newest readable listing
+    /// or update reply. Its fields are empty when only a reply reported it.
     pending: Option<RuntimeConfig>,
-    /// A runtime waits for a reboot, as of the last listing or update reply.
-    reboot_pending: bool,
+    /// The ticket of the last listing started, and of the newest one noted.
+    listings: u64,
+    noted: u64,
 }
 
 /// What a check adds to what was already published.
@@ -1073,11 +1081,14 @@ impl OutcomeState {
     }
 
     /// Note the runtime a listing shows waiting for a reboot, if any. An
-    /// unreadable listing proves nothing, so it changes nothing.
-    pub fn note_listing(&mut self, listed: Option<&RuntimeState>) {
-        if let Some(listed) = listed {
+    /// unreadable listing proves nothing, so it changes nothing, and neither
+    /// does one asked for before the newest noted: it may predate an update.
+    pub fn note_listing(&mut self, ticket: u64, listed: Option<&RuntimeState>) {
+        if let Some(listed) = listed
+            && ticket >= self.noted
+        {
+            self.noted = ticket;
             self.pending = listed.pending.clone();
-            self.reboot_pending = listed.pending.is_some();
         }
     }
 }
@@ -1092,6 +1103,14 @@ pub fn cached_trial(state: &SharedOutcome) -> Option<Trial> {
     state.lock().unwrap().trial.clone()
 }
 
+/// The ticket for a listing that is about to be read. Take it before the read:
+/// it orders the answers by when they were asked for.
+pub fn start_listing(state: &SharedOutcome) -> u64 {
+    let mut state = state.lock().unwrap();
+    state.listings += 1;
+    state.listings
+}
+
 /// The runtime last known to wait for a reboot, for a shadow.
 pub fn cached_pending(state: &SharedOutcome) -> Option<RuntimeConfig> {
     state.lock().unwrap().pending.clone()
@@ -1104,22 +1123,30 @@ pub fn cached_pending(state: &SharedOutcome) -> Option<RuntimeConfig> {
 #[cfg_attr(not(test), expect(dead_code, reason = "for the add-on sockets code"))]
 pub fn update_hold(state: &SharedOutcome) -> bool {
     let state = state.lock().unwrap();
-    state.reboot_pending || state.trial.is_some()
+    state.pending.is_some() || state.trial.is_some()
 }
 
 /// Bring `state` up to date after conn applied an update, and return the
 /// trial for the shadow. The reply's `reboot_required` counts even when the
-/// listing could not be read.
+/// listing, asked for with `ticket` after the reply, could not be read.
 async fn after_update(
     state: &SharedOutcome,
     bin: &str,
     reboot_required: bool,
+    ticket: u64,
     listed: Option<&RuntimeState>,
 ) -> Option<Trial> {
     {
         let mut state = state.lock().unwrap();
-        state.note_listing(listed);
-        state.reboot_pending |= reboot_required;
+        state.note_listing(ticket, listed);
+        if reboot_required {
+            state.noted = state.noted.max(ticket);
+            state.pending.get_or_insert(RuntimeConfig {
+                id: None,
+                name: None,
+                version: None,
+            });
+        }
     }
     refresh_trial(state, bin).await
 }
@@ -2432,6 +2459,11 @@ mod tests {
         }
     }
 
+    fn note(state: &SharedOutcome, listed: Option<&RuntimeState>) {
+        let ticket = start_listing(state);
+        state.lock().unwrap().note_listing(ticket, listed);
+    }
+
     const NO_AVOCADOCTL: &str = "/nonexistent/update-hold/avocadoctl";
 
     #[test]
@@ -2447,12 +2479,12 @@ mod tests {
     #[test]
     fn update_hold_follows_the_pending_runtime_in_a_listing() {
         let state = SharedOutcome::default();
-        state.lock().unwrap().note_listing(Some(&listed(true)));
+        note(&state, Some(&listed(true)));
         assert!(update_hold(&state));
         // An unreadable listing proves nothing.
-        state.lock().unwrap().note_listing(None);
+        note(&state, None);
         assert!(update_hold(&state));
-        state.lock().unwrap().note_listing(Some(&listed(false)));
+        note(&state, Some(&listed(false)));
         assert!(!update_hold(&state));
     }
 
@@ -2461,7 +2493,7 @@ mod tests {
         let _guard = STUB_LOCK.lock().await;
         // Neither the listing nor the status can be read; the reply says enough.
         let state = SharedOutcome::default();
-        after_update(&state, NO_AVOCADOCTL, true, None).await;
+        after_update(&state, NO_AVOCADOCTL, true, start_listing(&state), None).await;
         assert!(update_hold(&state));
     }
 
@@ -2469,7 +2501,14 @@ mod tests {
     async fn update_hold_is_on_after_an_update_that_left_a_runtime_pending() {
         let _guard = STUB_LOCK.lock().await;
         let state = SharedOutcome::default();
-        after_update(&state, NO_AVOCADOCTL, false, Some(&listed(true))).await;
+        after_update(
+            &state,
+            NO_AVOCADOCTL,
+            false,
+            start_listing(&state),
+            Some(&listed(true)),
+        )
+        .await;
         assert!(update_hold(&state));
     }
 
@@ -2477,7 +2516,14 @@ mod tests {
     async fn update_hold_stays_off_after_an_update_that_is_already_active() {
         let _guard = STUB_LOCK.lock().await;
         let state = SharedOutcome::default();
-        after_update(&state, NO_AVOCADOCTL, false, Some(&listed(false))).await;
+        after_update(
+            &state,
+            NO_AVOCADOCTL,
+            false,
+            start_listing(&state),
+            Some(&listed(false)),
+        )
+        .await;
         assert!(!update_hold(&state));
     }
 
@@ -2486,7 +2532,14 @@ mod tests {
         let _guard = STUB_LOCK.lock().await;
         let (dir, bin) = stub_avocadoctl("after", TRIAL_STATUS);
         let state = shared_with(None);
-        let seen = after_update(&state, bin.to_str().unwrap(), false, None).await;
+        let seen = after_update(
+            &state,
+            bin.to_str().unwrap(),
+            false,
+            start_listing(&state),
+            None,
+        )
+        .await;
         assert_eq!(seen, Some(trial("R2", "u-3")));
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -2497,16 +2550,18 @@ mod tests {
         })
     }
 
-    #[tokio::test]
-    async fn pending_reboot_survives_a_failed_listing_after_an_update() {
+    /// The shadow sent after an update that needs a reboot, from an avocadoctl
+    /// that applies it and closes every other call unanswered.
+    async fn shadow_after_update_with_failed_listing(
+        tag: &str,
+        state: &SharedOutcome,
+    ) -> serde_json::Value {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let _guard = STUB_LOCK.lock().await;
-        let dir = std::env::temp_dir().join(format!("pending-update-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("pending-update-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let sock = dir.join("avocadoctl.sock");
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
-        // Applies the update, then closes every other call unanswered.
         let server = tokio::spawn(async move {
             loop {
                 let (mut conn, _) = listener.accept().await.unwrap();
@@ -2519,8 +2574,6 @@ mod tests {
                 }
             }
         });
-        let state = SharedOutcome::default();
-        state.lock().unwrap().note_listing(Some(&listed(true)));
         let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
         handle_server_message(
             r#"{"type":0}"#,
@@ -2537,7 +2590,7 @@ mod tests {
             NO_AVOCADOCTL,
             &out_tx,
             30,
-            &state,
+            state,
             None,
         )
         .await;
@@ -2547,9 +2600,52 @@ mod tests {
             .unwrap();
         let shadow: serde_json::Value = serde_json::from_str(&sent).unwrap();
         assert_eq!(shadow["type"], "shadow");
-        assert_eq!(shadow["pending_reboot"], pending_r2());
         server.abort();
         std::fs::remove_dir_all(dir).unwrap();
+        shadow
+    }
+
+    // One test, because the update gate is global to the process.
+    #[tokio::test]
+    async fn pending_reboot_survives_a_failed_listing_after_an_update() {
+        let _guard = STUB_LOCK.lock().await;
+        let known = SharedOutcome::default();
+        note(&known, Some(&listed(true)));
+        let shadow = shadow_after_update_with_failed_listing("known", &known).await;
+        assert_eq!(shadow["pending_reboot"], pending_r2());
+        // Nothing was listed before: the reboot is certain, its runtime unknown.
+        let unknown = SharedOutcome::default();
+        let shadow = shadow_after_update_with_failed_listing("unknown", &unknown).await;
+        assert_eq!(
+            shadow["pending_reboot"],
+            serde_json::json!({
+                "runtime_id": null, "runtime_name": null, "runtime_version": null
+            })
+        );
+        // The next readable listing names it.
+        note(&unknown, Some(&listed(true)));
+        assert_eq!(cached_pending(&unknown).unwrap().id.as_deref(), Some("R2"));
+    }
+
+    #[tokio::test]
+    async fn a_listing_asked_for_before_an_update_does_not_clear_its_reboot() {
+        let _guard = STUB_LOCK.lock().await;
+        for after in [Some(listed(true)), None] {
+            let state = SharedOutcome::default();
+            let before = start_listing(&state);
+            let ticket = start_listing(&state);
+            after_update(&state, NO_AVOCADOCTL, true, ticket, after.as_ref()).await;
+            state
+                .lock()
+                .unwrap()
+                .note_listing(before, Some(&listed(false)));
+            assert!(
+                cached_pending(&state).is_some(),
+                "listed: {}",
+                after.is_some()
+            );
+            assert!(update_hold(&state));
+        }
     }
 
     /// Run one connection whose avocadoctl socket is missing, so every listing
@@ -2599,7 +2695,7 @@ mod tests {
     async fn pending_reboot_survives_a_failed_listing_on_reconnect() {
         let _guard = STUB_LOCK.lock().await;
         let state = SharedOutcome::default();
-        state.lock().unwrap().note_listing(Some(&listed(true)));
+        note(&state, Some(&listed(true)));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let connection = spawn_connection(&listener, NO_AVOCADOCTL, &state);
         let sent = tokio::time::timeout(
@@ -2635,7 +2731,7 @@ mod tests {
         .await
         .expect("the status read started");
         // An update leaves a runtime pending while the read is running.
-        state.lock().unwrap().note_listing(Some(&listed(true)));
+        note(&state, Some(&listed(true)));
         std::fs::write(dir.join("avocadoctl.go"), "").unwrap();
         let sent = tokio::time::timeout(Duration::from_secs(10), broker)
             .await
