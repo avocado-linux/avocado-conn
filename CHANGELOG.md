@@ -20,7 +20,10 @@ and the project uses [Semantic Versioning](https://semver.org/).
   `pending_reboot: {runtime_id, runtime_name, runtime_version}`.
   The `runtime_*` fields keep naming the running runtime. Both keys are
   absent when nothing is pending. When the runtime list cannot be read, the
-  shadow keeps the last known `pending_reboot`.
+  shadow keeps the `pending_reboot` conn last knew. Its three fields are null
+  when an update asked for a reboot and the list has not named the runtime
+  yet. conn does not keep the value across its own restart: until the list is
+  read again, the shadow has no `pending_reboot`.
 - `reboot_required` in `update_result` is for the server: conn publishes that
   event only on `event/<device_id>`. A client on the device that waits for the
   reboot must read `rebootRequired` in avocadoctl's own reply instead. Under
