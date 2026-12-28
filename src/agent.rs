@@ -363,6 +363,7 @@ mod tests {
         Trial {
             runtime_id: runtime.to_string(),
             update_id: update.to_string(),
+            deployment_id: None,
         }
     }
 

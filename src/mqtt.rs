@@ -944,6 +944,9 @@ pub fn build_shadow(
             "runtime_id": t.runtime_id,
             "update_id": t.update_id,
         });
+        if let Some(id) = &t.deployment_id {
+            shadow["trial"]["deployment_id"] = serde_json::json!(id);
+        }
     }
     shadow
 }
@@ -1906,10 +1909,30 @@ mod tests {
         assert!(st.pending.is_none());
     }
 
+    #[test]
+    fn outcome_shadow_trial_carries_the_deployment_id_only_when_reported() {
+        let shadow_trial = |status: &str| {
+            let trial = crate::outcome::parse_status(status).unwrap().trial;
+            build_shadow(true, 30, None, None, None, trial.as_ref())["trial"].clone()
+        };
+
+        assert_eq!(
+            shadow_trial(
+                r#"{"outcome":null,"trial":{"runtime_id":"R2","update_id":"u-3","deployment_id":"dep-1"}}"#
+            ),
+            serde_json::json!({"runtime_id": "R2", "update_id": "u-3", "deployment_id": "dep-1"})
+        );
+        assert_eq!(
+            shadow_trial(r#"{"outcome":null,"trial":{"runtime_id":"R2","update_id":"u-3"}}"#),
+            serde_json::json!({"runtime_id": "R2", "update_id": "u-3"})
+        );
+    }
+
     fn trial(runtime: &str, update: &str) -> crate::outcome::Trial {
         crate::outcome::Trial {
             runtime_id: runtime.into(),
             update_id: update.into(),
+            deployment_id: None,
         }
     }
 

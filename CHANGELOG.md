@@ -37,7 +37,9 @@ and the project uses [Semantic Versioning](https://semver.org/).
   its health trial the shadow carries `trial: {runtime_id, update_id}`, and
   the `runtime_*` fields keep naming the active runtime; a shadow is sent when
   a trial starts or ends. A failed or timed-out status read is logged once and
-  changes nothing.
+  changes nothing. When avocadoctl reports a `deployment_id`, the event and the
+  shadow's `trial` carry it, so the server can match them with the deployment
+  that caused the update.
 - The `avocadoctl_bin` setting names the avocadoctl command that is run for
   the update status. It defaults to `avocadoctl`.
 - A refusal with the avocadoctl error `RuntimeRejected` is reported as an

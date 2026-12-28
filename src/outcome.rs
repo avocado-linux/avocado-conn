@@ -18,6 +18,8 @@ pub struct Record {
     pub outcome: String,
     pub runtime_id: String,
     pub recorded_at: u64,
+    /// The deployment avocadoctl read from the signed update metadata.
+    pub deployment_id: Option<String>,
     pub reason: Option<String>,
     pub previous_runtime_id: Option<String>,
     pub kind: Option<String>,
@@ -28,6 +30,8 @@ pub struct Record {
 pub struct Trial {
     pub runtime_id: String,
     pub update_id: String,
+    /// As in [`Record`].
+    pub deployment_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +46,7 @@ struct RawStatus {
     update_id: Option<String>,
     runtime_id: Option<String>,
     recorded_at_unix: Option<u64>,
+    deployment_id: Option<String>,
     reason: Option<String>,
     previous_runtime_id: Option<String>,
     kind: Option<String>,
@@ -52,6 +57,7 @@ struct RawStatus {
 struct RawTrial {
     runtime_id: Option<String>,
     update_id: Option<String>,
+    deployment_id: Option<String>,
 }
 
 /// Parse the JSON `update status` prints. A missing outcome, or a record
@@ -71,6 +77,7 @@ pub fn parse_status(json: &str) -> Result<Status> {
             outcome,
             runtime_id,
             recorded_at,
+            deployment_id: raw.deployment_id,
             reason: raw.reason,
             previous_runtime_id: raw.previous_runtime_id,
             kind: raw.kind,
@@ -81,6 +88,7 @@ pub fn parse_status(json: &str) -> Result<Status> {
         (Some(runtime_id), Some(update_id)) => Some(Trial {
             runtime_id,
             update_id,
+            deployment_id: t.deployment_id,
         }),
         _ => None,
     });
@@ -103,6 +111,7 @@ impl Record {
             .as_ref()
             .map(|r| r.chars().take(MAX_REASON_CHARS).collect());
         for (key, value) in [
+            ("deployment_id", &self.deployment_id),
             ("reason", &reason),
             ("previous_runtime_id", &self.previous_runtime_id),
             ("kind", &self.kind),
@@ -229,7 +238,8 @@ mod tests {
             status.trial,
             Some(Trial {
                 runtime_id: "R2".into(),
-                update_id: "u-3".into()
+                update_id: "u-3".into(),
+                deployment_id: None,
             })
         );
     }
@@ -243,6 +253,27 @@ mod tests {
         .unwrap();
         assert_eq!(status.record.unwrap().update_id, "u-1");
         assert_eq!(status.trial.unwrap().runtime_id, "R2");
+    }
+
+    #[test]
+    fn outcome_event_carries_the_deployment_id_of_the_record() {
+        let status = parse_status(
+            r#"{"outcome":"rolled_back","update_id":"u-2","runtime_id":"R3",
+                "recorded_at_unix":5,"deployment_id":"dep-1"}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            status.record.unwrap().event(),
+            json!({
+                "type": "update_outcome",
+                "update_id": "u-2",
+                "outcome": "rolled_back",
+                "runtime_id": "R3",
+                "recorded_at": 5,
+                "deployment_id": "dep-1",
+            })
+        );
     }
 
     #[test]
